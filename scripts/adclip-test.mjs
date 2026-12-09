@@ -8,6 +8,7 @@
 //   2) fixtures/adclip/multi-source.json —— 11 个源 117 集、13661 组:分辨率 + 首帧 PTS + 是否插播(逐类抽帧确认)。
 //      含同分辨率插播(只能靠时间戳抓)。硬指标:正片组 0 误跳
 //   3) fixtures/worker/*.m3u8 + 合成分辨率/时间戳 —— 全主分辨率零动作;1080zyk 型 / wsyzy 型必须跳掉
+//   2f) fixtures/adclip/hot-2026-11.json —— 2026-11-02 实抓 嫁金钗 26 集(如意/暴风/电影天堂)+ 其余热门剧/电影/动漫/综艺 + 短剧《折腰》
 //   4) 对抗(审查清单):±8px 怪组 / 合集里另一集换分辨率 / 89s OP / 冷开场后的 OP / 片尾 60s 彩蛋 / 回到开头 / 倍速 ...
 // 模拟方式与 hls.js 1.1.5 一致:#EXT-X-DISCONTINUITY 让下一个分片 cc+1;一组的分辨率和 PTS 偏移在它的首个分片被转封装时
 //   (FRAG_PARSING_INIT_SEGMENT / INIT_PTS_FOUND)才知道 = 组起点进入"播放头 + 预加载窗口"时;seek 后从落点重新往前加载,已学到的保留。
@@ -385,7 +386,7 @@ console.log('[2e] planCuts / cutPlaylist / toCutTime');
         const offs = g.map((x, i) => (i === 10 || i === 16) ? (shift += 20, 1.4667 - x.start) : 1.48 - shift);
         const resOf = cc => (cc === 10 || cc === 16) ? '1280x720' : '1920x1080';
         ok(C.planCuts(g, resOf, null, { offOf: cc => offs[cc] }).length === 2, 'planCuts:证据够 → 剪两段');
-        ok(C.planCuts(g, resOf, { maxCutShare: 0.05 }, { offOf: cc => offs[cc] }).length === 0, 'planCuts:剪掉总长超过 maxCutShare → 一段都不剪');
+        ok(C.planCuts(g, resOf, { maxCutShare: 0.05, shortCutShare: 0.05 }, { offOf: cc => offs[cc] }).length === 0, 'planCuts:剪掉总长超过 maxCutShare → 一段都不剪');
         // 正片只有 30s、广告 20s:主分辨率证据不足(要 ≥ 2× 段长)→ 不剪
         const gs = C.groupsFromFrags(fragsFromDurs([15, 20, 15]));
         ok(C.planCuts(gs, cc => cc === 1 ? '1280x720' : '1920x1080', null, { offOf: cc => cc === 1 ? 1.4667 - 15 : (cc === 0 ? 1.48 : 1.48 - 20) }).length === 0, 'planCuts:主分辨率证据不足 → 宁可不剪');
@@ -500,7 +501,166 @@ console.log('[2c] probeTs');
     ok(!threw, '截断的视频包不抛异常', pt);
 }
 
+// ============ 2g) 假断点(原生 HLS):probeTs 读音频 PTS / mergeCcs / cutPlaylist 去标记 ============
+// iPad / Safari 原生 HLS 在 PTS 原样接上的 DISCONTINUITY 上会顿一下声音(断点后音频比画面早 50-80ms);hls.js 按 cc 重新对齐不怕。
+console.log('[2g] 假断点:apts / mergeCcs / cutPlaylist(merge)');
+{
+    // —— probeTs.apts:拿真实样本(PAT + PMT + 视频包)重拼一个带音频轨的头 ——
+    const TS = JSON.parse(fs.readFileSync(path.join(ROOT, 'scripts/fixtures/adclip/ts-heads.json'), 'utf8')).samples;
+    const s0 = TS.find(s => s.label === 'rycj 正片 1080x810'), b = Buffer.from(s0.b64, 'base64');
+    const pidOf = (p) => ((b[p + 1] & 0x1f) << 8) | b[p + 2];
+    const pkts = []; for (let p = 0; p + 188 <= b.length; p += 188) pkts.push(b.subarray(p, p + 188));
+    const pmtPkt = pkts[1], pmtPid = pidOf(188);
+    const sec = 4 + 1 + pmtPkt[4];   // section 起点(pointer_field 之后)
+    const vEs = (() => { const pil = ((pmtPkt[sec + 10] & 0x0f) << 8) | pmtPkt[sec + 11]; const e = sec + 12 + pil; return { type: pmtPkt[e], pid: ((pmtPkt[e + 1] & 0x1f) << 8) | pmtPkt[e + 2] }; })();
+    const A_PID = 0x101 === vEs.pid ? 0x102 : 0x101;
+    const mkPmt = (withAudio) => {
+        const body = [0x02, 0, 0, 0x00, 0x01, 0xc1, 0, 0, 0xe0 | (vEs.pid >> 8), vEs.pid & 0xff, 0xf0, 0x00,
+            vEs.type, 0xe0 | (vEs.pid >> 8), vEs.pid & 0xff, 0xf0, 0x00];
+        if (withAudio) body.push(0x0f, 0xe0 | (A_PID >> 8), A_PID & 0xff, 0xf0, 0x00);
+        const len = body.length - 3 + 4;
+        body[1] = 0xb0 | (len >> 8); body[2] = len & 0xff;
+        const out = Buffer.alloc(188, 0xff);
+        out[0] = 0x47; out[1] = 0x40 | (pmtPid >> 8); out[2] = pmtPid & 0xff; out[3] = 0x10; out[4] = 0;
+        Buffer.from(body.concat([0, 0, 0, 0])).copy(out, 5);
+        return out;
+    };
+    const ptsB = (pts90) => { const hi = Math.floor(pts90 / 1073741824), mid = Math.floor(pts90 / 32768) % 32768, lo = pts90 % 32768; return [0x21 | (hi << 1), mid >> 7, ((mid & 0x7f) << 1) | 1, lo >> 7, ((lo & 0x7f) << 1) | 1]; };
+    const aPes = (apts) => { const out = Buffer.alloc(188, 0xff); out[0] = 0x47; out[1] = 0x40 | (A_PID >> 8); out[2] = A_PID & 0xff; out[3] = 0x10; Buffer.from([0, 0, 1, 0xc0, 0, 0, 0x80, 0x80, 5, ...ptsB(Math.round(apts * 90000)), 0xff, 0xf1, 0x50, 0x80]).copy(out, 4); return out; };
+    const vMore = (() => { const out = Buffer.alloc(188, 0xff); out[0] = 0x47; out[1] = 0x40 | (vEs.pid >> 8); out[2] = vEs.pid & 0xff; out[3] = 0x10; Buffer.from([0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5, ...ptsB(Math.round((s0.pts + 0.04) * 90000)), 0, 0, 0, 1, 0x09]).copy(out, 4); return out; })();
+    const head = (layout) => Buffer.concat(layout.map(x => x === 'PMT+A' ? mkPmt(true) : x === 'PMT' ? mkPmt(false) : x === 'A' ? aPes(s0.pts - 0.068) : x === 'V2' ? vMore : x));
+    const vid = pkts.slice(2);
+    const pBefore = C.probeTs(new Uint8Array(head([pkts[0], 'PMT+A', 'A', ...vid, 'V2'])));
+    ok(pBefore && Math.abs(pBefore.apts - (s0.pts - 0.068)) < 1e-4 && Math.abs(pBefore.pts - s0.pts) < 1e-6 && pBefore.width === s0.width, 'apts:音频 PES 在视频前面', pBefore);
+    const pAfter = C.probeTs(new Uint8Array(head([pkts[0], 'PMT+A', ...vid, 'V2', 'A'])));
+    ok(pAfter && Math.abs(pAfter.apts - (s0.pts - 0.068)) < 1e-4 && pAfter.width === s0.width && Math.abs(pAfter.pts - s0.pts) < 1e-6, 'apts:音频 PES 在第二个视频 PES 后面也找得到', pAfter);
+    const pNoA = C.probeTs(new Uint8Array(head([pkts[0], 'PMT', ...vid, 'V2'])));
+    ok(pNoA && pNoA.apts === null && pNoA.width === s0.width, 'apts:PMT 里没有音频轨 → null,视频照常', pNoA);
+    const pMiss = C.probeTs(new Uint8Array(head([pkts[0], 'PMT+A', ...vid, 'V2'])));
+    ok(pMiss && pMiss.apts === null && Math.abs(pMiss.pts - s0.pts) < 1e-6, 'apts:有音频轨但头里没有音频 PES → null', pMiss);
+
+    // —— mergeCcs ——
+    const G = (durs) => { let t = 0; return durs.map((d, cc) => { const g = { cc, start: t, end: t + d, dur: d, n: 5, sn0: cc * 5 }; t += d; return g; }); };
+    const pr = (pts, apts, w = 1920, h = 1080) => ({ pts, apts, width: w, height: h, codec: 'avc' });
+    {
+        // 定长切块(每组 20s),PTS 一路接着走,音频早 68ms → 全是假断点
+        const g = G([20, 20, 20, 20, 20]);
+        const P = cc => pr(1.48 + g[cc].start, 1.412 + g[cc].start);
+        ok(JSON.stringify(C.mergeCcs(g, P, [])) === '[1,2,3,4]', 'mergeCcs:定长切块、PTS 一路接上 → 全是假断点');
+        ok(JSON.stringify(C.mergeCcs(g, cc => cc === 2 ? undefined : P(cc), [])) === '[1,4]', 'mergeCcs:有一组没探到 → 它两边的标记照留');
+        ok(JSON.stringify(C.mergeCcs(g, cc => cc === 3 ? pr(P(3).pts, P(3).apts, 1280, 720) : P(cc), [])) === '[1,2]', 'mergeCcs:分辨率变了 → 不去(两边都留)');
+        ok(JSON.stringify(C.mergeCcs(g, cc => cc === 3 ? pr(P(3).pts, P(3).apts + 0.5) : P(cc), [])) === '[1,2]', 'mergeCcs:视频接上、音频差 0.5s → 不去');
+        ok(JSON.stringify(C.mergeCcs(g, cc => cc === 3 ? pr(P(3).pts, null) : P(cc), [])) === '[1,2,3,4]', 'mergeCcs:一边没读到音频 → 按视频判');
+        ok(JSON.stringify(C.mergeCcs(g, cc => pr(1.48 + g[cc].start * 1.001, 1.412 + g[cc].start * 1.001), [])) === '[1,2,3,4]', 'mergeCcs:EXTINF 与实际差 0.1% 的累计漂移在容差内');
+        ok(JSON.stringify(C.mergeCcs(g, cc => cc === 4 ? pr(P(4).pts + 1, P(4).apts + 1) : P(cc), [])) === '[1,2,3]', 'mergeCcs:差 1s(真断点)→ 不去');
+    }
+    {
+        // 正片 | 插播(PTS 从 1.4667 重新开始)| 正片(时钟"停"了一个插播长:接着插播前的正片走)
+        const g = G([30, 30, 17.6, 30, 30]);
+        const pts = [1.48, 31.48, 1.4667, 61.48, 91.48];
+        const P = cc => pr(pts[cc], pts[cc] - 0.068);
+        ok(JSON.stringify(C.mergeCcs(g, P, [2])) === '[1,3,4]', 'mergeCcs:剪掉插播后,接缝两边正片 PTS 接得上 → 接缝也是假断点');
+        ok(JSON.stringify(C.mergeCcs(g, P, [])) === '[1,4]', 'mergeCcs:插播没剪 → 它两边是真断点');
+        const bridged = [1.48, 31.48, 1.4667, 79.08, 109.08];   // 正片时钟跨过插播一直在走(+17.6s)
+        ok(JSON.stringify(C.mergeCcs(g, cc => pr(bridged[cc], bridged[cc] - 0.068), [2])) === '[1,4]', 'mergeCcs:时钟架桥(剪掉后差一个插播长)→ 接缝照留');
+        ok(JSON.stringify(C.mergeCcs([], P, [])) === '[]' && JSON.stringify(C.mergeCcs(null, P, null)) === '[]', 'mergeCcs:空输入不抛');
+    }
+
+    // —— cutPlaylist(merge):真实的兰香如故第 1 集(电影天堂,定长切块 113 组 + 2 段插播),每组首帧 PTS 用实测值 ——
+    const raw = fs.readFileSync(path.join(ROOT, 'scripts/fixtures/adclip/dytt-lxrg1.m3u8'), 'utf8');
+    const BASE = 'https://cdn.example/20260911/x/3000k/hls/mixed.m3u8';
+    const fr = parseM3u8(raw), gg = C.groupsFromFrags(fr);
+    const lx = JSON.parse(fs.readFileSync(path.join(ROOT, 'scripts/fixtures/adclip/dytt.json'), 'utf8')).episodes.find(e => e.key === 'dytt_lxrg_0');
+    const byCc = new Map(gg.map((g, i) => [g.cc, i]));
+    const probeOf = cc => { const i = byCc.get(cc); const [w, h] = lx.g[i][1].split('x').map(Number); return { pts: lx.g[i][2], apts: null, width: w, height: h, codec: 'avc' }; };
+    const cuts = C.planCuts(gg, cc => lx.g[byCc.get(cc)][1], null, { offOf: cc => lx.g[byCc.get(cc)][2] - gg[byCc.get(cc)].start });
+    const ccs = []; cuts.forEach(c => { for (let k = c.cc0; k <= c.cc1; k++) ccs.push(k); });
+    const merges = C.mergeCcs(gg, probeOf, ccs);
+    const plain = C.cutPlaylist(raw, BASE, ccs), merged = C.cutPlaylist(raw, BASE, ccs, merges);
+    const discN = t => (t.match(/#EXT-X-DISCONTINUITY\n/g) || []).length;
+    const segsOf = t => t.split('\n').filter(l => l && l[0] !== '#');
+    ok(merges.length >= 100 && merges.every(cc => !ccs.includes(cc)), '兰香如故:剪掉 2 段插播后,假断点 ≥100 个(都不在剪掉的组里)', { merges: merges.length, groups: gg.length });
+    ok(merged && segsOf(merged.text).join() === segsOf(plain.text).join() && merged.kept === plain.kept && merged.removed === plain.removed && merged.removedDur === plain.removedDur,
+        'cutPlaylist(merge):分片、剪掉的段、总时长与不去标记时完全一致');
+    ok(merged.merged === discN(plain.text) - discN(merged.text) && discN(merged.text) === discN(plain.text) - merges.length && discN(merged.text) <= 8,
+        'cutPlaylist(merge):只少了这些标记', { plain: discN(plain.text), merged: discN(merged.text), n: merges.length });
+    // 剩下的标记 = 真断点(PTS 接不上 / 分辨率变了);再分组后每组首帧 PTS 都对得上 EXTINF 累计(没有被吞掉的跳变)
+    const g2 = C.groupsFromFrags(parseM3u8(merged.text));
+    const inner = merged.text.slice(merged.text.indexOf('#EXTINF:'));   // 这份清单第一片前面本来就有一个标记(不分组)
+    ok(g2.length === discN(inner) + 1, '去标记后再分组:组数 = 分片之间的标记数 + 1', { groups: g2.length, inner: discN(inner) });
+    const lead = gg.map(g => ({ g, p: probeOf(g.cc) }));
+    const keptG = lead.filter(x => !ccs.includes(x.g.cc));
+    ok(g2.every((g, i) => i === 0 || !merges.includes(keptG.find(x => Math.abs(x.g.start - (g.start + cuts.filter(c => c.end <= x.g.start + 1e-6).reduce((a, c) => a + c.dur, 0))) < 1e-6).g.cc)),
+        '去标记后每个留下的标记都不在假断点上');
+    ok(JSON.stringify(C.cutPlaylist(raw, BASE, ccs, [])) === JSON.stringify(Object.assign({}, plain, { merged: 0 })) && plain.merged === 0,
+        'cutPlaylist:不传 / 传空 merge 与旧行为逐字一致(hls.js 的 cc 编号不能变)');
+    // 不剪只去假断点:两段插播(4 组)两边的 PTS 都接不上(插播自带时间轴),这 4 个真断点必须留着,其余全去
+    const m0 = C.mergeCcs(gg, probeOf, []), kept0 = gg.map(g => g.cc).filter(c => !m0.includes(c));
+    const adCcs = ccs.slice().sort((a, b) => a - b), adNext = adCcs.map(c => c + 1).filter(c => !adCcs.includes(c));
+    ok(JSON.stringify(kept0.slice(1)) === JSON.stringify(adCcs.filter(c => !adCcs.includes(c - 1)).concat(adNext).sort((a, b) => a - b)),
+        '不剪只去假断点:留下的恰好是插播进出两边的标记', { kept: kept0, ads: adCcs });
+    const onlyMerge = C.cutPlaylist(raw, BASE, [], m0);
+    ok(onlyMerge && onlyMerge.removed === 0 && onlyMerge.kept === fr.length && discN(onlyMerge.text) === kept0.length, '不剪只去假断点:一片不少,标记数 = 留下的组数(含第一片前那个)', onlyMerge && discN(onlyMerge.text));
+    ok(g2.length > 1 || discN(inner) === 0, '剪后再分组的检查不是空过');
+}
+
 // ============ 3) worker 真实清单 + 合成分辨率/时间戳 ============
+// ============ 2f) 2026-11 热门剧真实数据(嫁金钗等):整集判定与真值逐组一致,跨站净时长一致 ============
+console.log('[2f] 2026-11 热门剧真实数据');
+{
+    const HOT = JSON.parse(fs.readFileSync(path.join(ROOT, 'scripts/fixtures/adclip/hot-2026-11.json'), 'utf8')).episodes;
+    let ads = 0, adDur = 0;
+    const miss = [], fp = [], late = [], lost = [], net = {};
+    for (const ep of HOT) {
+        const frags = fragsFromDurs(ep.g.map(x => x[0]));
+        const groups = C.groupsFromFrags(frags);
+        const resOf = cc => ep.g[cc][1] || undefined, offOf = cc => ep.g[cc][2] == null ? undefined : ep.g[cc][2] - groups[cc].start;
+        const cuts = C.planCuts(groups, resOf, null, { offOf });
+        const inCut = new Set();
+        cuts.forEach(c => { for (let k = c.g0; k <= c.g1; k++) inCut.add(k); });
+        ep.g.forEach((x, i) => {
+            if (x[3]) { ads++; adDur += x[0]; if (!inCut.has(i)) miss.push(ep.key + '#' + i + ' +' + x[0]); }
+            else if (inCut.has(i)) fp.push(ep.key + '#' + i + ' +' + x[0]);
+        });
+        const t = ep.title + '|' + ep.ep;
+        (net[t] = net[t] || {})[ep.src] = ep.g.reduce((a, x) => a + (x[3] ? 0 : x[0]), 0);
+        // 播放中跳过(预加载窗口里才知道)同样全中、不误伤
+        const truth = g => ({ res: resOf(g.cc), off: offOf(g.cc), ad: !!ep.g[g.cc][3] });
+        const r = simulate(frags, truth);
+        if (r.contentLost > 0.5 * Math.max(1, r.events.length)) lost.push([ep.key, +r.contentLost.toFixed(1)]);
+        if (r.maxWatched > 1) late.push([ep.key, r.maxWatched]);
+    }
+    ok(HOT.length >= 100, '夹具不少于 100 集', HOT.length);
+    ok(fp.length === 0, '整集判定:正片 0 误剪', fp.slice(0, 8));
+    ok(miss.length === 0, '整集判定:插播 0 漏剪', miss.slice(0, 8));
+    ok(lost.length === 0, '播放中跳过:正片 0 误跳', lost.slice(0, 5));
+    ok(late.length === 0, '播放中跳过:每段实际看到 <= 1s', late.slice(0, 5));
+    // 同一集跨站净时长(去掉插播后)一致:独立佐证"真值没把正片算成插播"。已知例外逐个抽帧确认过:
+    //   暴风 e2 实为第 3 集内容(站方挂错);暴风 e13 比如意/电影天堂多两段各 ~10s 剧情;如意 e16 清单 EXTINF 累积漂移(每 120s 差 ~1.6s)
+    const EXC = new Set(['嫁金钗|2', '嫁金钗|13', '嫁金钗|16']);
+    const bad = [];
+    let compared = 0;
+    for (const [k, m] of Object.entries(net)) {
+        const v = Object.values(m);
+        if (v.length < 2 || !k.startsWith('嫁金钗') || EXC.has(k)) continue;
+        compared++;
+        if (Math.max(...v) - Math.min(...v) > 0.5) bad.push([k, m]);
+    }
+    ok(compared >= 22 && bad.length === 0, '嫁金钗:跨站净时长一致', { compared, bad: bad.slice(0, 4) });
+    console.log('    ' + HOT.length + ' 集 ' + ads + ' 个插播组(' + adDur.toFixed(0) + 's),正片误剪 ' + fp.length + ',漏剪 ' + miss.length + ',跨站核对 ' + compared + ' 集');
+    // 短剧放宽只给"分辨率不同 + PTS 重新开始":同分辨率、或长剧,占比超过上限照样不动
+    const zy = HOT.find(e => e.key === 'ruyi_折腰_e43');
+    const gz = C.groupsFromFrags(fragsFromDurs(zy.g.map(x => x[0])));
+    const offz = cc => zy.g[cc][2] - gz[cc].start;
+    ok(C.planCuts(gz, cc => zy.g[cc][1], null, { offOf: offz }).length === 1, '短剧:22s 广告占 31% → 剪');
+    ok(C.planCuts(gz, cc => zy.g[cc][1], { shortRunFrac: 0.1 }, { offOf: offz }).length === 0, '短剧:关掉放宽 → 不剪(确实是放宽在起作用)');
+    ok(C.planCuts(gz, () => '1080x1920', null, { offOf: offz }).length === 0, '短剧:同分辨率不放宽');
+    const longG = C.groupsFromFrags(fragsFromDurs([300, 45, 300]));
+    ok(C.planCuts(longG, cc => cc === 1 ? '1280x720' : '1920x1080', null, { offOf: cc => cc === 0 ? 1.48 : cc === 1 ? 1.48 - 300 : 301.48 - 345 }).length === 1, '放宽边界:645s 的集 45s 中插(7%)本来就在 10% 内');
+    const midG = C.groupsFromFrags(fragsFromDurs([350, 55, 350]));
+    ok(C.planCuts(midG, cc => cc === 1 ? '1280x720' : '1920x1080', { maxRunFrac: 0.05 }, { offOf: cc => cc === 0 ? 1.48 : cc === 1 ? 1.48 - 350 : 351.48 - 405 }).length === 0, '放宽边界:>=10 分钟的集不放宽');
+}
+
 console.log('[3] worker 夹具');
 const fixture = name => parseM3u8(fs.readFileSync(path.join(FIX, name), 'utf8'));
 for (const name of fs.readdirSync(FIX).filter(n => n.endsWith('.m3u8'))) {
@@ -634,9 +794,18 @@ console.log('[5] 接线');
 {
     const html = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8').split('\r\n').join('\n');
     const sw = fs.readFileSync(path.join(ROOT, 'public/sw.js'), 'utf8');
-    const tag = html.match(/<script[^>]+src="libs\/js\/ad-clip-core\.js\?v=([^"]+)"[^>]*defer><\/script>/);
-    ok(!!tag, 'index.html 以 defer 引入 ad-clip-core.js?v=');
+    const tag = html.match(/\{ src: 'libs\/js\/ad-clip-core\.js\?v=([^']+)', ok: function \(\) \{ return !!window\.AdClipCore; \} \}/);   // 🧩 按需加载(window.dgLoadPlayerLibs)
+    ok(!!tag, 'index.html 由 dgLoadPlayerLibs 按需引入 ad-clip-core.js?v=');
     ok(tag && sw.indexOf("'./libs/js/ad-clip-core.js?v=" + tag[1] + "'") > 0, 'sw.js 预缓存同一个 ?v=(改库必须同步升版)');
+    ok(tag && +tag[1] === C.VERSION, '?v= 跟判定核心 VERSION 一致(计划缓存按 VERSION 作废,脚本版本也得跟上)', { v: tag && tag[1], VERSION: C.VERSION });
+    // 假断点只在原生 HLS 交付时去掉:hls.js 通道(_apply 出的 text)的 cc 编号不能变;计划缓存连同 merges 一起存 / 取
+    const adCutSrc = html.slice(html.indexOf('window.adCut = {'), html.indexOf('window.adCut = {') + 60000);
+    const applyFn = adCutSrc.slice(adCutSrc.indexOf('_apply(text, baseUrl, cuts, info) {'), adCutSrc.indexOf('async _plan('));
+    ok(/AdClipCore\.cutPlaylist\(text, baseUrl, ccs\);/.test(applyFn) && !/merges\)/.test(applyFn.replace(/merges: info\.merges \|\| \[\]/, '')), 'hls.js 通道(_apply):剪后清单不去标记');
+    const nativeFn = adCutSrc.slice(adCutSrc.indexOf('async _nativeRun(video, job) {'), adCutSrc.indexOf('async _nativeRun(video, job) {') + 6000);
+    ok(/AdClipCore\.cutPlaylist\(text, url, ccs, merges\)/.test(nativeFn) && /res\.merges/.test(nativeFn), '原生 HLS 交付(_nativeRun):剪后清单带 merges 去掉假断点');
+    ok(/AdClipCore\.mergeCcs\(gs, cc => first\[cc\], ccsOf\(cuts\)\)/.test(adCutSrc) && /cuts: cuts\.map\([^\n]*\), m: merges \}/.test(adCutSrc) && /Array\.isArray\(hit\.m\)/.test(adCutSrc),
+        '扫描完按探到的首片算 merges,计划缓存连同 merges 一起存 / 取');
     const ct = html.slice(html.indexOf('window._dgHlsCustomType = function'), html.indexOf('function buildOfflineHlsConfig()'));
     ok(/adClipSkip\.attach\(hls, video\)[\s\S]*hls\.loadSource\(video\.src\)/.test(ct), '唯一的 new Hls 处在 loadSource 之前挂 attach(要收 MANIFEST_PARSED)');
     ok(/window\.adClipSkip\.check\(dp\.video\.currentTime\)\) return;\s*\n\s*if \(dp\.video && window\.skipManager\) window\.skipManager\.check/.test(html), 'timeupdate 里去插播先于跳片头,动作了本 tick 直接 return');
@@ -662,6 +831,13 @@ const RESUME_CORE = (() => {
     return m ? m[1] : '';
 })();
 ok(/function dgNetShaped\(e\)/.test(RESUME_CORE), 'index.html 有 <dg-resume-core> 段(dgNetShaped)');
+// <dg-hole-core>:[6c] 里和 adClipSkip 同跑(确认插播留下的大缺口它不碰)
+const HOLE_CORE = (() => {
+    const h = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8').split('\r\n').join('\n');
+    const m = /\/\/ <dg-hole-core>\n([\s\S]*?)\n\s*\/\/ <\/dg-hole-core>/.exec(h);
+    return m ? m[1] : '';
+})();
+ok(/const dgHoleWatch = /.test(HOLE_CORE), 'index.html 有 <dg-hole-core> 段(dgHoleWatch)');
 {
     const html = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8').split('\r\n').join('\n');
     const body = RESUME_CORE + '\n' + html.slice(html.indexOf('window.adClipSkip = {'), html.indexOf('let _lastProgressSaveTime'));
@@ -1489,6 +1665,251 @@ console.log('[6b] 播放前剪清单端到端');
         const v4 = vid({ src: MEDIA });
         ok(E.adCut.attachNative(v4, {}) === false && v4.src === MEDIA, '服务器不能托管(hls_cut:false)→ 不接管 src');
     }
+
+    // ============ 6c) hls.js 通道:主动探头 + 不下载已判定的插播 + 清缓冲 ============
+    // 取片逻辑照抄 hls.js 1.1.5 的 doTickIdle:bufferInfo.end 只算播放头所在那段连续缓冲;getNextFragment 取覆盖该位置的分片;
+    //   分片已 OK 且 nextLoadPosition 更靠后 → 用 nextLoadPosition 再取一次(这条路径不封顶的话,跳过广告后会一路下完整集)。rate = 带宽 / 码率
+    console.log('[6c] hls.js 通道');
+    const HOT6 = JSON.parse(fs.readFileSync(path.join(ROOT, 'scripts/fixtures/adclip/hot-2026-11.json'), 'utf8')).episodes;
+    async function runHls(ep, o = {}) {
+        const frags = [];
+        let tt = 0, sn = o.startSN || 0;
+        ep.g.forEach((x, gi) => {
+            const n = Math.max(1, Math.round(x[0] / 4));
+            for (let k = 0; k < n; k++) { frags.push({ sn: sn++, cc: gi, start: tt, duration: x[0] / n, url: 'https://cdn.example/hls/s' + gi + '_' + k + '.ts', k }); tt += x[0] / n; }
+        });
+        const total = tt, details = { live: false, fragments: frags };
+        const reqs = [];
+        const fetchStub = async (url, op) => {
+            reqs.push([url, op && op.headers && op.headers.Range]);
+            if (o.status) return { ok: false, status: o.status };
+            const m = /s(\d+)_(\d+)\.ts/.exec(url), x = ep.g[+m[1]];
+            const data = tsWith(x[1] === '1280x720' ? S720 : S1080, x[2]);
+            return { ok: true, status: 206, url, body: null, arrayBuffer: async () => data.slice().buffer };
+        };
+        let clock = 0;
+        const timers = []; let tid = 0;
+        const fakeST = (fn, ms) => { const id = ++tid; timers.push({ id, at: clock + (ms || 0), fn }); return id; };
+        const fakeCT = id => { const i = timers.findIndex(x => x.id === id); if (i >= 0) timers.splice(i, 1); };
+        const runTimers = () => { for (; ;) { const i = timers.findIndex(x => x.at <= clock); if (i < 0) break; const x = timers.splice(i, 1)[0]; try { x.fn(); } catch (e) { } } };
+        const log = [], hooks = {};
+        const tracker = new Map();
+        const pick = (pos, d) => { const ls = d.fragments; if (pos <= ls[0].start) return ls[0]; return ls.find(x => pos >= x.start - 0.001 && pos < x.start + x.duration - 0.001) || null; };
+        const hls = {
+            config: { maxBufferLength: 30, _dgCut: o.sess || undefined },
+            streamController: o.noHook ? undefined : { fragmentTracker: { getState: x => tracker.get(x.sn) || 'NOT_LOADED' }, getNextFragment: pick },
+            on(e, h) { (hooks[e] = hooks[e] || []).push(h); },
+            off(e, h) { hooks[e] = (hooks[e] || []).filter(x => x !== h); },
+            trigger(e, d) {
+                if (e === 'bufferFlushing') {
+                    log.push(['flush', +d.startOffset.toFixed(2), +d.endOffset.toFixed(2), d.type]);
+                    if (!o.noFlushedEvent) { const fl = (hooks.bufferFlushed || []).slice(); fl.forEach(h => h(e, { type: 'audio' })); log.push(['audioFlushed']); fl.forEach(h => h(e, { type: 'video' })); }
+                    return;
+                }
+                (hooks[e] || []).slice().forEach(h => h(e, d));
+            }
+        };
+        const HlsStub = { Events: { MANIFEST_PARSED: 'manifestParsed', LEVEL_LOADED: 'levelLoaded', FRAG_LOADING: 'fragLoading', FRAG_PARSED: 'fragParsed', FRAG_PARSING_INIT_SEGMENT: 'initSeg', INIT_PTS_FOUND: 'initPts', DESTROYING: 'destroying', BUFFER_FLUSHING: 'bufferFlushing', BUFFER_FLUSHED: 'bufferFlushed' } };
+        // 缓冲 = 若干不连续的区间(绕开广告后中间有空洞)
+        let ranges = [], cur = null, progress = 0, nextLoad = 0;
+        const addRange = (a, b) => { ranges.push([a, b]); ranges.sort((x, y) => x[0] - y[0]); const m = []; for (const r of ranges) { const l = m[m.length - 1]; if (l && r[0] <= l[1] + 0.01) l[1] = Math.max(l[1], r[1]); else m.push(r.slice()); } ranges = m; };
+        const rangeAt = x => ranges.find(r => x >= r[0] - 0.001 && x < r[1] - 0.01);
+        const bufEnd = x => { const r = ranges.find(q => x >= q[0] - 0.1 && x <= q[1] + 0.1); return r ? Math.max(x, r[1]) : x; };
+        let landing = false, landStall = 0;
+        const video = {
+            src: 'blob:x', _t: o.startAt || 0, playbackRate: 1, paused: false, seeking: false, ended: false, duration: total,
+            get readyState() { return rangeAt(this._t) ? 4 : 2; },
+            get currentTime() { return this._t; },
+            set currentTime(x) {
+                log.push(['seek', +this._t.toFixed(2), +x.toFixed(2)]);
+                this._t = x; landing = true;
+                if (cur && !(x >= cur.start - 0.3 && x < cur.start + cur.duration)) { cur = null; progress = 0; }
+            },
+            get buffered() { return { length: ranges.length, start: i => ranges[i][0], end: i => ranges[i][1] }; },
+            addEventListener() { }, removeEventListener() { }
+        };
+        if (o.startAt) { const i = frags.findIndex(x => o.startAt >= x.start && o.startAt < x.start + x.duration); nextLoad = frags[i].start; addRange(frags[i].start, frags[i].start); }
+        let endedFired = false;
+        const dpStub = { video, plugins: { hls }, container: null, seek(x) { video.currentTime = x; }, notice() { }, events: { trigger(e) { if (e === 'ended') endedFired = true; } }, bar: { set() { } }, danmaku: null };
+        const win = { AdClipCore: C, AdFilter: { isEnabled: () => true }, fetch: fetchStub, Hls: HlsStub };
+        const ls = { getItem: () => null, setItem() { } }, ss = { getItem: () => null, setItem() { } };
+        const docStub = { hidden: false }, navStub = { onLine: true };
+        const make = new Function('window', 'AdClipCore', 'dp', 'localStorage', 'sessionStorage', 'performance', 'fetch', '_navSeq', 'URL', 'AbortController', 'console', 'document', 'navigator', 'setTimeout', 'clearTimeout', 'Hls',
+            body + '\nreturn window.adClipSkip;');
+        const skip = make(win, C, dpStub, ls, ss, { now: () => clock }, fetchStub, 1, URL, AbortController, { log() { }, warn() { } }, docStub, navStub, fakeST, fakeCT, HlsStub);
+        skip.vue = { _playToken: 1, _activePlaySeq: 1, _liveActive: false, _activeKz: null, _isCasting: () => false, _outroSkipped: false, currentSource: { site_key: 'x' }, _activeOffCached: !!o.offCached };
+        if (o.maxActions != null) skip.MAX_ACTIONS = o.maxActions;
+        skip.attach(hls, video);
+        const st = hls._adClip;
+        if (o.override) for (let i = 0; i < ep.g.length; i++) if (ep.g[i][3]) st.overrides[i] = 1;
+        // 🩹 真的 <dg-hole-core> 和 adClipSkip 同跑(同一个假时钟 / 同一个 video):插播留下的大缺口它不该碰
+        let holeW = null;
+        if (o.hole) {
+            const setI = (fn, ms) => { const id = ++tid; const arm = () => timers.push({ id, at: clock + ms, fn: () => { arm(); fn(); } }); arm(); return id; };
+            hls.media = video; hls.levels = null;
+            holeW = new Function('performance', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', HOLE_CORE + '\nreturn dgHoleWatch;')({ now: () => clock }, fakeST, fakeCT, setI, fakeCT)(hls, video, { destroying: 'destroying' });
+        }
+        hls.trigger('levelLoaded', { details });
+        const get = p => hls.streamController ? hls.streamController.getNextFragment(p, details) : pick(p, details);
+        const state = x => tracker.get(x.sn) || 'NOT_LOADED';
+        const seenCc = new Set(), loaded = [];
+        const tick = () => new Promise(r => setImmediate(r));
+        const adAt = x => { let s = 0; for (const g of ep.g) { if (x >= s && x < s + g[0]) return !!g[3]; s += g[0]; } return false; };
+        const until = o.until != null ? o.until : total - 0.3;
+        let watched = 0, maxWatched = 0, stall = 0, steps = 0, contentLost = 0, maxAhead = 0;
+        while (!endedFired && video.currentTime < until && steps++ < 60000) {
+            // doTickIdle
+            let budget = 0.25 * (o.rate || 20);
+            while (budget > 0) {
+                if (!cur) {
+                    const be = bufEnd(video._t);
+                    if (be - video._t >= hls.config.maxBufferLength) break;
+                    let g = get(be);
+                    if (g && state(g) === 'OK' && nextLoad > be) g = get(nextLoad);
+                    if (!g || state(g) === 'OK') break;
+                    cur = g; progress = 0; nextLoad = g.start + g.duration;
+                    loaded.push(g);
+                    hls.trigger('fragLoading', { frag: g });
+                }
+                const need = cur.duration - progress;
+                if (budget < need) { progress += budget; budget = 0; break; }
+                budget -= need;
+                const g = cur; cur = null; progress = 0;
+                addRange(g.start, g.start + g.duration); tracker.set(g.sn, 'OK');
+                const x = ep.g[g.cc];
+                if (x[1]) hls.trigger('initSeg', { id: 'main', frag: g, tracks: { video: { metadata: { width: +x[1].split('x')[0], height: +x[1].split('x')[1] } } } });
+                if (!seenCc.has(g.cc) && x[2] != null) { seenCc.add(g.cc); hls.trigger('initPts', { id: 'main', frag: g, initPTS: (x[2] - g.start) * 90000, timescale: 90000 }); }
+                hls.trigger('fragParsed', {});
+            }
+            if (ranges.length) maxAhead = Math.max(maxAhead, ranges[ranges.length - 1][1] - video._t);
+            const before = video.currentTime;
+            if (!(o.noCheck && before >= o.noCheck[0] && before < o.noCheck[1])) skip.check(before);
+            for (let k = 0; k < 3; k++) await tick();
+            if (video.currentTime !== before) {   // 这个 tick 跳了:越过的正片算误伤(落点余量之外)
+                const a = before, b = video.currentTime;
+                let s = 0;
+                for (const g of ep.g) { const x0 = Math.max(a, s), x1 = Math.min(b, s + g[0]); if (x1 > x0 && !g[3]) contentLost += x1 - x0; s += g[0]; }
+            }
+            if (o.punch) for (let i = 0; i < ranges.length; i++) { const q = ranges[i]; if (q[0] < o.punch[0] && q[1] > o.punch[1]) { ranges.splice(i, 1, [q[0], o.punch[0]], [o.punch[1], q[1]]); break; } }   // 模拟音频淘汰留下的小洞(不会被重新加载)
+            const r = rangeAt(video._t);
+            if (r) {
+                landing = false;
+                if (adAt(video._t)) { watched += 0.25; maxWatched = Math.max(maxWatched, watched); } else watched = 0;
+                video._t = Math.min(video._t + 0.25, r[1]);
+            } else { stall += 0.25; if (landing) landStall += 0.25; }
+            clock += 250;
+            runTimers();
+        }
+        const adFrags = loaded.filter(g => ep.g[g.cc][3]);
+        const holeSkips = holeW ? holeW.skips : null;
+        if (holeW) holeW.stop();
+        return { log, reqs, st, maxWatched, stall, landStall, contentLost, maxAhead, adFrags, loaded, passed: video.currentTime >= until, endedFired, seeks: log.filter(x => x[0] === 'seek'), flushes: log.filter(x => x[0] === 'flush'), holeSkips };
+    }
+    const hotEp = k => HOT6.find(e => e.key === k);
+    const ry1 = hotEp('ruyi_嫁金钗_e1'), dy2 = hotEp('dytt_嫁金钗_e2'), dy1 = hotEp('dytt_嫁金钗_e1'), bf1 = hotEp('baofeng_嫁金钗_e1');
+    ok(ry1 && dy2 && dy1 && bf1, '夹具里有 嫁金钗 如意/电影天堂/暴风 e1/e2');
+    const ry1Ad = (() => { let s = 0; for (const g of ry1.g) { if (g[3]) return { start: s, end: s + g[0] }; s += g[0]; } })();
+    // 弱网(带宽 ≈ 码率 1.2 倍):以前 20s 广告看 15.3s;清缓冲 + 主动探头后不放广告了但落点没缓冲,要转一个分片的圈;现在广告压根不下载,正片提前缓冲好
+    let rh = await runHls(ry1, { rate: 1.2, startAt: ry1Ad.start - 25, until: ry1Ad.end + 10 });
+    ok(rh.maxWatched <= 1, '弱网:如意 20s 中插实际看到 <= 1s', { watched: rh.maxWatched, seeks: rh.seeks });
+    ok(rh.adFrags.length === 0, '弱网:已判定的插播一片都不下载', rh.adFrags.map(x => x.sn));
+    ok(rh.landStall === 0, '弱网:落点已缓冲好,跳过去不转圈', { landStall: rh.landStall, seeks: rh.seeks });
+    ok(rh.flushes.length === 0, '广告没下载过:不用清缓冲', rh.flushes);
+    ok(rh.reqs.length > 0 && rh.reqs.every(x => x[1] === 'bytes=0-16383'), '弱网:主动探头只读每组首片前 16KB', rh.reqs.slice(0, 3));
+    ok(rh.seeks.length === 1 && Math.abs(rh.seeks[0][2] - ry1Ad.end - 0.1) < 0.01, '弱网:落点 = 段后 + 0.1s', rh.seeks);
+    ok(rh.contentLost < 0.5, '弱网:没吃正片', rh.contentLost);
+    // 探头被 CDN 拒绝 → 判定不了 → 广告照常下载:退回"解析完再跳",不影响播放
+    rh = await runHls(ry1, { rate: 1.2, startAt: ry1Ad.start - 25, until: ry1Ad.end + 10, status: 403 });
+    ok(rh.reqs.length <= 2 && rh.st.failed === true, 'CDN 403:本实例不再探(最多并发那 2 个请求)', rh.reqs.length);
+    ok(rh.seeks.length >= 1 && rh.maxWatched > 1 && rh.adFrags.length > 0, 'CDN 403:退回 hls.js 事件(广告照常下载,解析完再跳)', { watched: rh.maxWatched, seeks: rh.seeks });
+    // 广告已经下载进缓冲(换片钩子挂不上 / 判定晚了):跳之前先清掉这一段,清完才 seek;范围 = 整段(两组广告也是一个范围)
+    rh = await runHls(ry1, { rate: 20, until: ry1Ad.end + 5, noHook: true });
+    ok(rh.adFrags.length > 0, '没有 streamController → 退回下载广告,不报错', rh.adFrags.length);
+    ok(rh.flushes.length === 1 && Math.abs(rh.flushes[0][1] - ry1Ad.start) < 0.01 && Math.abs(rh.flushes[0][2] - ry1Ad.end) < 0.01 && rh.flushes[0][3] === null, '清缓冲范围 = 插播段(音视频都清)', rh.flushes);
+    ok(rh.log.findIndex(x => x[0] === 'flush') < rh.log.findIndex(x => x[0] === 'seek') && rh.seeks.length === 1, '先清缓冲后 seek', rh.log.slice(0, 4));
+    ok(rh.log.findIndex(x => x[0] === 'audioFlushed') < rh.log.findIndex(x => x[0] === 'seek'), '要等视频也删完才 seek(音频的 BUFFER_FLUSHED 不算)', rh.log.slice(0, 4));
+    ok(rh.maxWatched <= 1, '广告在缓冲里:实际看到 <= 1s', rh.maxWatched);
+    rh = await runHls(ry1, { rate: 20, until: ry1Ad.end + 5, noHook: true, noFlushedEvent: true });
+    ok(rh.seeks.length === 1 && rh.maxWatched <= 1, 'BUFFER_FLUSHED 没来 → 150ms 后照样 seek', { seeks: rh.seeks, watched: rh.maxWatched });
+    // 整集(含 P 模式跨两组 / R 模式 / 暴风两段):中插一片不下载、跳过去不转圈、不误伤;预加载总量不失控
+    for (const [ep, name] of [[ry1, '如意'], [dy2, '电影天堂 1080p(同分辨率跨两组)'], [dy1, '电影天堂 720p'], [bf1, '暴风']]) {
+        const isTail = i => ep.g.slice(i).every(y => y[3]);
+        const midRuns = ep.g.filter((x, i) => x[3] && !(i > 0 && ep.g[i - 1][3]) && !isTail(i)).length;
+        let maxAd = 0, curAd = 0;
+        for (const x of ep.g) { curAd = x[3] ? curAd + x[0] : 0; maxAd = Math.max(maxAd, curAd); }
+        for (const rate of [20, 2.5, 1.2]) {
+            const r = await runHls(ep, { rate });
+            const midAd = r.adFrags.filter(g => !isTail(g.cc));
+            ok(r.seeks.length === midRuns, name + ' 整集 rate=' + rate + ':每段中插都跳', { seeks: r.seeks, midRuns });
+            ok(midAd.length === 0 && r.flushes.length === 0, name + ' 整集 rate=' + rate + ':中插一片不下载、不用清缓冲', { n: midAd.length, flushes: r.flushes });
+            ok(r.landStall === 0, name + ' 整集 rate=' + rate + ':跳过去不转圈', r.landStall);
+            ok(r.maxWatched <= 1, name + ' 整集 rate=' + rate + ':每段实际看到 <= 1s', r.maxWatched);
+            ok(r.contentLost < 0.5 * Math.max(1, r.seeks.length), name + ' 整集 rate=' + rate + ':没吃正片', r.contentLost);
+            ok(r.maxAhead <= 30 + maxAd + 15, name + ' 整集 rate=' + rate + ':预加载不失控(段前 + 段后 <= 窗口)', r.maxAhead);
+        }
+    }
+    {
+        const r = await runHls(dy2, { rate: 20, until: 400, noHook: true });
+        ok(r.flushes.length === 1 && r.flushes[0][2] - r.flushes[0][1] > 19 && r.flushes[0][2] - r.flushes[0][1] < 19.2, '两组广告只清一次,范围覆盖两组(19.07s)', r.flushes);
+    }
+    // 安全阀:绝不卡死在广告留下的空洞前
+    {
+        const r = await runHls(ry1, { rate: 2.5, startAt: ry1Ad.start - 20, until: ry1Ad.end + 5, noCheck: [ry1Ad.start - 5, ry1Ad.start + 8] });
+        ok(r.passed && r.adFrags.length > 0, '到点 check 没跳(停在空洞前)→ 还原,把广告下下来接着播', { passed: r.passed, ad: r.adFrags.length, stall: r.stall });
+        ok(r.stall <= 12, '…停顿只有下载广告首片那一下', r.stall);
+        const r2 = await runHls(ry1, { rate: 1.2, startAt: ry1Ad.start + 5, until: ry1Ad.end + 5 });
+        ok(r2.passed && r2.seeks.length >= 1 && r2.maxWatched <= 8, '拖进广告中间:照常下载 → 判定 → 跳出去,不卡死', { passed: r2.passed, seeks: r2.seeks, watched: r2.maxWatched });
+        const r3 = await runHls(ry1, { rate: 2.5, startAt: ry1Ad.start - 20, until: ry1Ad.end + 5, maxActions: 0 });
+        ok(r3.passed && r3.adFrags.length > 0 && r3.seeks.length === 0, '跳转次数已用完:不再绕开广告(否则到点没人跳)', { passed: r3.passed, ad: r3.adFrags.length });
+        const r4 = await runHls(ry1, { rate: 2.5, startAt: ry1Ad.start - 20, until: ry1Ad.end + 5, override: true });
+        ok(r4.passed && r4.adFrags.length > 0 && r4.seeks.length === 0, '这段已放弃跳过(overrides):不再绕开', { passed: r4.passed, ad: r4.adFrags.length });
+    }
+    // 🩹 缓冲小洞跳过器同跑:绕开插播留下的大缺口绝不误跳;所有跳转、下载、转圈时长和不挂它时一模一样
+    {
+        for (const [ep, name] of [[ry1, '如意'], [dy2, '电影天堂 1080p'], [dy1, '电影天堂 720p'], [bf1, '暴风']]) {
+            for (const rate of [20, 2.5, 1.2]) {
+                const a = await runHls(ep, { rate }), b = await runHls(ep, { rate, hole: true });
+                ok(b.holeSkips.length === 0, name + ' 整集 rate=' + rate + ':跳过器零动作', b.holeSkips);
+                ok(JSON.stringify(a.seeks) === JSON.stringify(b.seeks) && a.adFrags.length === b.adFrags.length && a.loaded.length === b.loaded.length && a.landStall === b.landStall, name + ' 整集 rate=' + rate + ':挂不挂跳过器,跳转和下载都一样', { a: a.seeks, b: b.seeks });
+            }
+        }
+        const r = await runHls(ry1, { rate: 2.5, startAt: ry1Ad.start - 20, until: ry1Ad.end + 5, noCheck: [ry1Ad.start - 5, ry1Ad.start + 8], hole: true });
+        ok(r.passed && r.holeSkips.length === 0 && r.adFrags.length > 0, '到点 check 没跳、停在大缺口前:跳过器不碰,走安全阀把广告下下来', { passed: r.passed, skips: r.holeSkips });
+        const r2 = await runHls(ry1, { rate: 1.2, startAt: ry1Ad.start + 5, until: ry1Ad.end + 5, hole: true });
+        ok(r2.passed && r2.holeSkips.length === 0 && r2.seeks.length >= 1, '拖进广告中间:跳过器不碰', { passed: r2.passed, skips: r2.holeSkips });
+        // 对照:同样的模拟里真有小洞时它确实在工作(上面的"零动作"不是因为没跑)
+        const p0 = await runHls(ry1, { rate: 20, until: 200, punch: [150.2, 150.35] });
+        ok(!p0.passed, '小洞对照:不挂跳过器永久卡在洞前', p0.seeks);
+        const p1 = await runHls(ry1, { rate: 20, until: 200, punch: [150.2, 150.35], hole: true });
+        ok(p1.passed && p1.holeSkips.length === 1 && p1.holeSkips[0].at === 150.2 && p1.holeSkips[0].to === 150.36, '小洞对照:挂上之后跳到下一段 +0.01,接着播', p1.holeSkips);
+    }
+    // 两段广告离得近:第一段之后的正片够了就停,不去碰第二段
+    {
+        const ep = { g: [[60, '1920x1080', 1.48, 0], [20, '1280x720', 1.4667, 1], [15, '1920x1080', 61.48, 0], [20, '1280x720', 1.4667, 1], [200, '1920x1080', 76.48, 0]] };
+        const r = await runHls(ep, { rate: 2.5 });
+        ok(r.seeks.length === 2 && r.adFrags.length === 0 && r.landStall === 0 && r.contentLost < 1, '相邻两段广告:都绕开、都跳过', { seeks: r.seeks, ad: r.adFrags.length, land: r.landStall, lost: r.contentLost });
+    }
+    // 播放前整集扫完(sess.full)→ 播放中不再探;没扫全 → 探
+    rh = await runHls(ry1, { rate: 20, until: 200, sess: { full: true } });
+    ok(rh.reqs.length === 0, '播放前已整集扫完:播放中零探测请求', rh.reqs.length);
+    rh = await runHls(ry1, { rate: 20, until: 200, sess: { full: false } });
+    ok(rh.reqs.length > 0, '播放前没扫全:播放中继续探', rh.reqs.length);
+    rh = await runHls(ry1, { rate: 20, until: 200, offCached: true });
+    ok(rh.reqs.length === 0, '离线副本:不去网络上探', rh.reqs.length);
+    // hls.js 的 sn 从 MEDIA-SEQUENCE 起算:探头和换片的下标都要减掉首片 sn
+    rh = await runHls(ry1, { rate: 1.2, startAt: ry1Ad.start - 25, until: ry1Ad.end + 5, startSN: 1000 });
+    ok(rh.reqs.length > 0 && rh.maxWatched <= 1 && rh.adFrags.length === 0 && rh.landStall === 0, 'MEDIA-SEQUENCE 非 0:探头地址和换片都对', { reqs: rh.reqs.length, watched: rh.maxWatched, ad: rh.adFrags.length, land: rh.landStall });
+    // 探到的值让位给 hls.js 真解析的(不算"一组两种分辨率"被打成 mixed)
+    {
+        const r = await runHls(ry1, { rate: 1.2, startAt: ry1Ad.start - 25, until: ry1Ad.end + 40 });
+        ok(!Object.values(r.st.res).includes(C.MIXED), '探头 + hls.js 事件:没有组被误标 mixed', r.st.res);
+    }
+    // 换片钩子依赖 hls.min.js 内部方法:换版本时这里先报警(_hookLoad 自己也会静默退回下载广告)
+    {
+        const hm = fs.readFileSync(path.join(ROOT, 'public/libs/js/hls.min.js'), 'utf8');
+        ok(/\.getNextFragment=function\(/.test(hm) && /this\.getNextFragment\(g,d\)/.test(hm) && /this\.streamController=new /.test(hm) && /NOT_LOADED="NOT_LOADED"/.test(hm) && /\.getState=function\(/.test(hm), 'hls.min.js 还有 streamController.getNextFragment / fragmentTracker.getState(换片钩子的前提)');
+        ok(/addEventListener\('waiting'/.test(body) && /this\._hookLoad\(st, hls\)/.test(body), '接线:attach 挂换片钩子;waiting 时也判一次(走到空洞前马上跳)');
+    }
 }
 
 // ============ 7) 接线:原生通道 + SW 更新策略(静态) ============
@@ -1520,8 +1941,8 @@ console.log('[7] 原生通道 / SW 接线');
     ok(/window\.adCut\.onNativeError\(\(typeof dp !== 'undefined' && dp\) \? dp\.video : null, source\)/.test(html), 'handleError 把错误来源交给 onNativeError(startTimeout 不接管)');
     const body = html.slice(html.indexOf('window.adClipSkip = {'), html.indexOf('let _lastProgressSaveTime'));
     ok(/const ns = v\._adClipNative;\s*\n\s*if \(ns && !ns\.dead && v\.src === ns\.src\) return ns;/.test(body), '_cur:原生状态(video.src 必须还是挂载时那个)优先于 dp.plugins.hls 上残留的状态');
-    ok(/if \(st\.native\) this\._nativePump\(st\)/.test(body), 'check 里驱动原生探测');
-    ok(/st\.native \? d\.to : this\._landing/.test(body), '原生通道不等缓冲直接 seek');
+    ok(/this\._nativePump\(st\);\s+\/\/ 边播边探/.test(body) && /if \(!st\.native\) return this\._scanAhead\(st\)/.test(body), 'check 里驱动探测(原生 / hls.js 两个通道)');
+    ok(/st\.native \? null : this\._landing\(v, d\.to\)/.test(body) && /buffered == null \? d\.to : buffered/.test(body), '落点没缓冲也立刻跳(不等缓冲把广告放完)');
     const ci = html.indexOf('_srcClipOn(s) {');
     const clipOn = ci > 0 ? html.slice(ci, html.indexOf('_srcFilterOn(s) {', ci)) : '';
     ok(/window\.fetch/.test(clipOn) && !/_dgPreferNativeHls \|\| !window\.Hls/.test(clipOn) && /probeTs !== 'function'/.test(clipOn) && /_clipNativeBad\(s\.site_key\)/.test(clipOn),
@@ -1532,7 +1953,7 @@ console.log('[7] 原生通道 / SW 接线');
     ok(/const mayBeSharePage = isSpaRoot && url\.searchParams\.has\('play'\) && !url\.searchParams\.has\('_spa'\);/.test(s2) && /!mayBeSharePage\)/.test(s2), 'SW:分享预览页(/?play= 不带 _spa)不写外壳');
     ok(/url\.pathname === '\/sw\.js'\) return;/.test(sw), 'SW:sw.js 自身直达不缓存');
     ok(/r\.status < 500/.test(s2), 'SW:服务器 5xx(重启中)回缓存页面');
-    ok(/const key = isSpaRoot \? '\.\/' : event\.request/.test(s2), 'SW:深链统一存成一份外壳');
+    ok(/const key = isSpaRoot \? '\.\/' : (isTvRoot \? '\.\/tv\/' : )?event\.request/.test(s2), 'SW:深链统一存成一份外壳(电视版 /tv/ 另存一份)');
     const s3 = sw.slice(sw.indexOf('// 策略3'), sw.indexOf('// 策略4'));
     ok(/const exact = await cache\.match\(event\.request\);/.test(s3) && /ignoreSearch: true/.test(s3), 'SW:静态库先按完整 URL(含 ?v=)找,网络失败才回旧版本');
     for (const m of html.matchAll(/<script[^>]+src="(libs\/js\/[^"]+)"/g)) ok(sw.includes("'./" + m[1] + "'"), 'SW 预缓存键与页面引用一致:' + m[1]);

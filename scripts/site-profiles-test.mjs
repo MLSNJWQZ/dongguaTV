@@ -69,9 +69,15 @@ const eq = (a, b, name) => ok(JSON.stringify(a) === JSON.stringify(b), name, { g
 {
     const S = (key, api, extra) => Object.assign({ key, name: key, api, active: true }, extra || {});
     eq(P.profileFor(S('rycj', 'https://cj.rycjapi.com/api.php/provide/vod')),
-        { tier: 'noburn', res: '1080p', geo: false, note: '插播广告会被自动去除(播放前剪掉,或播放中自动跳过)', codec: '', clip: true }, 'profile: 如意 = noburn 1080p');
+        { tier: 'noburn', res: '1080p', geo: false, note: '插播广告会被自动去除(播放前剪掉,或播放中自动跳过)', codec: '', clip: true, resLie: true }, 'profile: 如意 = noburn 1080p,清单写的分辨率不可信');
     eq(P.profileFor(S('ffzy', 'http://api.ffzyapi.com/api.php/provide/vod')).geo, true, 'profile: 非凡 海外受限');
+    eq(P.profileFor(S('ffzy', 'http://api.ffzyapi.com/api.php/provide/vod')).clip, true, 'profile: 非凡 clip(源站封 CF 出口,worker 不在链路里,靠播放器剪/跳)');
+    eq(P.profileFor(S('bfzy', 'https://bfzyapi.com/api.php/provide/vod')).clip, false, 'profile: 暴风 不 clip(worker 够得着,清单层就删干净了)');
+    eq(P.profileFor(S('dyttzy', 'http://caiji.dyttzyapi.com/api.php/provide/vod')).clip, true, 'profile: 电影天堂 clip');
     eq(P.profileFor(S('myzy', 'https://api.maoyanapi.top/api.php/provide/vod')).res, 'sd', 'profile: 猫眼 标清');
+    eq(P.profileFor(S('xgzy', 'https://caiji.xgzyapi.com/api.php/provide/vod')), { tier: 'unknown', res: '1080p', geo: false, note: '', codec: '', clip: false, resLie: true }, 'profile: 西瓜 清单写的分辨率不可信(档位照旧未评测)');
+    ok(!('resLie' in P.profileFor(S('ffzy', 'http://api.ffzyapi.com/api.php/provide/vod'))), 'profile: 没标 rl 的站不带 resLie 字段');
+    ok(!('resLie' in P.profileFor({ key: 'r', api: 'https://cj.rycjapi.com/api.php/provide/vod', profile: { rl: 0 } })), 'override: db.json 写 rl:0 能关掉');
     eq(P.profileFor(S('lovedan', 'https://www.lovedan.net/api.php/provide/vod')).tier, 'ads', 'profile: www. 前缀也能命中');
     eq(P.profileFor(S('lzi', 'https://cj.lziapi.com/api.php/provide/vod/')),
         { tier: 'unknown', res: '', geo: true, note: '', codec: '', clip: false }, 'profile: 量子 未评测 + 海外受限');
@@ -105,9 +111,9 @@ const eq = (a, b, name) => ok(JSON.stringify(a) === JSON.stringify(b), name, { g
     eq(P.profileFor({ key: 'r', api, ad_tier: 'bogus' }).tier, 'unknown', 'override: 写错的档位 → 未评测(不保留旧值,免得以为生效了)');
     eq(P.profileFor({ key: 'r', api, ad_tier: '' }).tier, 'noburn', 'override: 空 ad_tier 忽略');
     eq(P.profileFor({ key: 'r', api, profile: { res: '720P' } }),
-        { tier: 'noburn', res: '720p', geo: false, note: '插播广告会被自动去除(播放前剪掉,或播放中自动跳过)', codec: '', clip: true }, 'override: profile 只改写了的字段');
+        { tier: 'noburn', res: '720p', geo: false, note: '插播广告会被自动去除(播放前剪掉,或播放中自动跳过)', codec: '', clip: true, resLie: true }, 'override: profile 只改写了的字段');
     eq(P.profileFor({ key: 'r', api, profile: { t: 'ads', r: '4K', geo: 1, n: '  新横幅  ' } }),
-        { tier: 'ads', res: '4k', geo: true, note: '新横幅', codec: '', clip: true }, 'override: profile 短字段(没写的 clip 沿用内置)');
+        { tier: 'ads', res: '4k', geo: true, note: '新横幅', codec: '', clip: true, resLie: true }, 'override: profile 短字段(没写的 clip / rl 沿用内置)');
     eq(P.profileFor({ key: 'r', api, profile: { note: '' } }).note, '', 'override: 空 note 可清掉内置备注');
     eq(P.profileFor({ key: 'r', api, profile: { c: 'H.265' } }).codec, 'hevc', 'override: 短字段 c 认 H.265 → hevc');
     eq(P.profileFor({ key: 'r', api, profile: { codec: 'avc' } }).codec, '', 'override: 非 HEVC 的 codec → 空');
@@ -154,7 +160,7 @@ const eq = (a, b, name) => ok(JSON.stringify(a) === JSON.stringify(b), name, { g
     const vc = fs.readFileSync(path.join(ROOT, 'api/index.js'), 'utf8');
     ok(/require\('\.\/lib\/site-profiles'\)/.test(srv), 'wire: server.js 静态 require');
     ok(/require\('\.\.\/lib\/site-profiles'\)/.test(vc), 'wire: api/index.js 静态 require');
-    ok(/res\.json\(withSiteProfiles\(sitesData\)\)/.test(srv), 'wire: server.js /api/sites 带档案表');
+    ok(/res\.json\(sitesPublic\(withSiteProfiles\(sitesData\)\)\)/.test(srv), 'wire: server.js /api/sites 带档案表(只发 key / 名字,不发 API 地址)');
     // 搜索:发出的每个出口都附 site_profile;写进缓存的 list 不带
     ok((srv.match(/site_profile/g) || []).length >= 6, 'wire: server.js 搜索出口附 site_profile');
     ok((vc.match(/site_profile/g) || []).length >= 6, 'wire: api/index.js 搜索出口附 site_profile');

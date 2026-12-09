@@ -1,0 +1,148 @@
+/*!
+ * Font Awesome Free 6.4.0 by @fontawesome - https://fontawesome.com
+ * License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License)
+ * Copyright 2023 Fonticons, Inc.
+ */
+/* 主站用的子集:由 scripts/build-fa-subset.mjs 生成,别手改;页面加了新图标就重跑那个脚本。完整版见 fontawesome.min.css */
+@font-face{font-family:"Font Awesome 6 Free";font-style:normal;font-weight:900;font-display:block;src:url(../webfonts/fa-solid-sub.woff2?v=addbbf9c) format("woff2")}
+@font-face{font-family:"Font Awesome 6 Free";font-style:normal;font-weight:400;font-display:block;src:url(../webfonts/fa-regular-sub.woff2?v=c2c01e7b) format("woff2")}
+@font-face{font-family:"Font Awesome 6 Brands";font-style:normal;font-weight:400;font-display:block;src:url(../webfonts/fa-brands-sub.woff2?v=1e0e4836) format("woff2")}
+.fa{font-family:var(--fa-style-family,"Font Awesome 6 Free");font-weight:var(--fa-style,900)}
+.fa,.fa-brands,.fa-classic,.fa-regular,.fa-solid,.fab,.far,.fas{-moz-osx-font-smoothing:grayscale;-webkit-font-smoothing:antialiased;display:var(--fa-display,inline-block);font-style:normal;font-variant:normal;line-height:1;text-rendering:auto}
+.fa-classic,.fa-regular,.fa-solid,.far,.fas{font-family:"Font Awesome 6 Free"}
+.fa-brands,.fab{font-family:"Font Awesome 6 Brands"}
+.fa-spin{-webkit-animation-delay:var(--fa-animation-delay,0s);animation-delay:var(--fa-animation-delay,0s);-webkit-animation-direction:var(--fa-animation-direction,normal);animation-direction:var(--fa-animation-direction,normal)}
+.fa-spin{-webkit-animation-name:fa-spin;animation-name:fa-spin;-webkit-animation-duration:var(--fa-animation-duration,2s);animation-duration:var(--fa-animation-duration,2s);-webkit-animation-iteration-count:var(--fa-animation-iteration-count,infinite);animation-iteration-count:var(--fa-animation-iteration-count,infinite);-webkit-animation-timing-function:var(--fa-animation-timing,linear);animation-timing-function:var(--fa-animation-timing,linear)}
+@media (prefers-reduced-motion:reduce){.fa-spin{-webkit-animation-delay:-1ms;animation-delay:-1ms;-webkit-animation-duration:1ms;animation-duration:1ms;-webkit-animation-iteration-count:1;animation-iteration-count:1;-webkit-transition-delay:0s;transition-delay:0s;-webkit-transition-duration:0s;transition-duration:0s}}
+@-webkit-keyframes fa-spin{0%{-webkit-transform:rotate(0deg);transform:rotate(0deg)}to{-webkit-transform:rotate(1turn);transform:rotate(1turn)}}
+@keyframes fa-spin{0%{-webkit-transform:rotate(0deg);transform:rotate(0deg)}to{-webkit-transform:rotate(1turn);transform:rotate(1turn)}}
+.fa-trash-alt:before{content:"\f2ed"}
+.fa-calendar-days:before{content:"\f073"}
+.fa-sign-out-alt:before{content:"\f2f5"}
+.fa-step-forward:before{content:"\f051"}
+.fa-backward:before{content:"\f04a"}
+.fa-cloud:before{content:"\f0c2"}
+.fa-film:before{content:"\f008"}
+.fa-lightbulb:before{content:"\f0eb"}
+.fa-circle-exclamation:before,.fa-exclamation-circle:before{content:"\f06a"}
+.fa-compress:before{content:"\f066"}
+.fa-square-check:before{content:"\f14a"}
+.fa-ghost:before{content:"\f6e2"}
+.fa-list:before{content:"\f03a"}
+.fa-folder-plus:before{content:"\f65e"}
+.fa-lock:before{content:"\f023"}
+.fa-share-alt:before{content:"\f1e0"}
+.fa-hourglass-half:before{content:"\f252"}
+.fa-users:before{content:"\f0c0"}
+.fa-eye-slash:before{content:"\f070"}
+.fa-chevron-up:before{content:"\f077"}
+.fa-wand-magic-sparkles:before{content:"\e2ca"}
+.fa-key:before{content:"\f084"}
+.fa-globe:before{content:"\f0ac"}
+.fa-ban:before{content:"\f05e"}
+.fa-star:before{content:"\f005"}
+.fa-random:before{content:"\f074"}
+.fa-crown:before{content:"\f521"}
+.fa-laugh-squint:before{content:"\f59b"}
+.fa-fire:before{content:"\f06d"}
+.fa-city:before{content:"\f64f"}
+.fa-microphone-alt:before,.fa-microphone-lines:before{content:"\f3c9"}
+.fa-unlock:before{content:"\f09c"}
+.fa-mug-hot:before{content:"\f7b6"}
+.fa-torii-gate:before{content:"\f6a1"}
+.fa-image:before{content:"\f03e"}
+.fa-microphone:before{content:"\f130"}
+.fa-rotate-left:before{content:"\f2ea"}
+.fa-play-circle:before{content:"\f144"}
+.fa-check-circle:before,.fa-circle-check:before{content:"\f058"}
+.fa-pause:before{content:"\f04c"}
+.fa-bomb:before{content:"\f1e2"}
+.fa-cloud-upload-alt:before{content:"\f0ee"}
+.fa-palette:before{content:"\f53f"}
+.fa-shield-alt:before{content:"\f3ed"}
+.fa-square:before{content:"\f0c8"}
+.fa-list-ol:before{content:"\f0cb"}
+.fa-arrow-right:before{content:"\f061"}
+.fa-heart:before{content:"\f004"}
+.fa-mobile-screen-button:before{content:"\f3cd"}
+.fa-volume-high:before{content:"\f028"}
+.fa-eye:before{content:"\f06e"}
+.fa-pen:before{content:"\f304"}
+.fa-comment-dots:before{content:"\f4ad"}
+.fa-redo:before{content:"\f01e"}
+.fa-hat-wizard:before{content:"\f6e8"}
+.fa-arrow-left:before{content:"\f060"}
+.fa-table-cells:before{content:"\f00a"}
+.fa-user-secret:before{content:"\f21b"}
+.fa-table-cells-large:before{content:"\f009"}
+.fa-comment:before{content:"\f075"}
+.fa-circle-info:before,.fa-info-circle:before{content:"\f05a"}
+.fa-camera:before{content:"\f030"}
+.fa-landmark:before{content:"\f66f"}
+.fa-rectangle-list:before{content:"\f022"}
+.fa-cog:before{content:"\f013"}
+.fa-clock:before{content:"\f017"}
+.fa-sliders-h:before,.fa-sliders:before{content:"\f1de"}
+.fa-flag-usa:before{content:"\f74d"}
+.fa-download:before{content:"\f019"}
+.fa-forward:before{content:"\f04e"}
+.fa-home:before{content:"\f015"}
+.fa-calendar-week:before{content:"\f784"}
+.fa-rotate-right:before{content:"\f2f9"}
+.fa-skull:before{content:"\f54c"}
+.fa-broadcast-tower:before,.fa-tower-broadcast:before{content:"\f519"}
+.fa-sun:before{content:"\f185"}
+.fa-ellipsis-h:before{content:"\f141"}
+.fa-bell:before{content:"\f0f3"}
+.fa-arrow-down:before{content:"\f063"}
+.fa-link:before{content:"\f0c1"}
+.fa-play:before{content:"\f04b"}
+.fa-magnifying-glass:before,.fa-search:before{content:"\f002"}
+.fa-chevron-down:before{content:"\f078"}
+.fa-arrow-up:before{content:"\f062"}
+.fa-tv:before{content:"\f26c"}
+.fa-list-check:before{content:"\f0ae"}
+.fa-circle-half-stroke:before{content:"\f042"}
+.fa-volume-xmark:before{content:"\f6a9"}
+.fa-grip:before{content:"\f58d"}
+.fa-plus:before{content:"\2b"}
+.fa-expand:before{content:"\f065"}
+.fa-times:before,.fa-xmark:before{content:"\f00d"}
+.fa-rocket:before{content:"\f135"}
+.fa-chevron-left:before{content:"\f053"}
+.fa-chevron-right:before{content:"\f054"}
+.fa-thumbtack:before{content:"\f08d"}
+.fa-sync-alt:before{content:"\f2f1"}
+.fa-spinner:before{content:"\f110"}
+.fa-qrcode:before{content:"\f029"}
+.fa-history:before{content:"\f1da"}
+.fa-magic:before{content:"\f0d0"}
+.fa-moon:before{content:"\f186"}
+.fa-yin-yang:before{content:"\f6ad"}
+.fa-up-right-and-down-left-from-center:before{content:"\f424"}
+.fa-dragon:before{content:"\f6d5"}
+.fa-check:before{content:"\f00c"}
+.fa-exclamation-triangle:before{content:"\f071"}
+.fa-share:before{content:"\f064"}
+.fa-paper-plane:before{content:"\f1d8"}
+.fa-dice:before{content:"\f522"}
+.fa-circle-xmark:before{content:"\f057"}
+.fa-earth-asia:before{content:"\f57e"}
+.fa-thumbs-up:before{content:"\f164"}
+.fa-mask:before{content:"\f6fa"}
+.fa-masks-theater:before{content:"\f630"}
+.fa-fighter-jet:before{content:"\f0fb"}
+.fa-video:before{content:"\f03d"}
+:host,:root{--fa-style-family-brands:"Font Awesome 6 Brands";--fa-font-brands:normal 400 1em/1 "Font Awesome 6 Brands"}
+.fa-brands,.fab{font-weight:400}
+.fa-qq:before{content:"\f1d6"}
+.fa-weixin:before{content:"\f1d7"}
+.fa-facebook-f:before{content:"\f39e"}
+.fa-instagram:before{content:"\f16d"}
+.fa-whatsapp:before{content:"\f232"}
+.fa-twitter:before{content:"\f099"}
+.fa-telegram:before{content:"\f2c6"}
+:host,:root{--fa-font-regular:normal 400 1em/1 "Font Awesome 6 Free"}
+.fa-regular,.far{font-weight:400}
+:host,:root{--fa-style-family-classic:"Font Awesome 6 Free";--fa-font-solid:normal 900 1em/1 "Font Awesome 6 Free"}
+.fa-solid,.fas{font-weight:900}

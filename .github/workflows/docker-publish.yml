@@ -6,6 +6,23 @@ name: Docker Build & Publish
 #  3. 只推 ghcr.io（去掉 Docker Hub：那是上游 ednovas 的仓库，你推不上去，登录也会失败）
 
 on:
+  push:
+    # Publish semver tags as releases.
+    tags: [ 'v*.*.*' ]
+    # main 一更新就重建 latest(以前只有打 tag / 手动才构建,latest 曾落后 main 53 个提交)
+    branches: [ "main" ]
+    # 不进网站运行的改动不用重建(打 tag 时不看这个列表,照常构建)
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'android/**'
+      - 'scripts/**'
+      - 'promo/**'
+      - 'cloudflare-*.js'
+      - '.github/workflows/android-build.yml'
+  pull_request:
+    branches: [ "main" ]
+  # 手动重建 latest:Node 基础镜像出安全补丁时不必等发版
   workflow_dispatch:
     inputs:
       platforms:
@@ -20,6 +37,11 @@ on:
     tags: [ 'v*.*.*' ]
   # 注：上游还加了 pull_request 触发，这里刻意不采用——PR 上也会走 push:true 推镜像，
   # 一是 fork 的 PR 令牌只读会失败，二是会产生无意义的 sha 标签。校验构建请用本地/手动触发。
+
+# 连着推几次 main:只留最新一次的构建,旧的取消,免得旧镜像晚完成把 latest 盖回去(每个 tag 各跑各的)
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   REGISTRY: ghcr.io

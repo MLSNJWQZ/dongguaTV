@@ -32,28 +32,51 @@
 // v39: 预缓存 libs/js/qrcode-generator.min.js?v=2.0.4(截帧分享卡片的二维码库;页面首次用到才按需加载,预缓存让它走 SWR、断网也能生成)。
 // v40: 升版只为让 install 重新预缓存 './' 与 './index.html'(v39 之后 index.html 改过多次没升版;总在 ?play= 深链上刷新的 iPad 一直启动旧外壳)。
 //      这一版页面:iOS 长时间后台回来的恢复(剪后清单重交/重接、原生扫描网络重试、覆盖层重排 + 首页隐藏)、播放页开着时新 SW 推迟刷新。
-const CACHE_VERSION = 'v40';
+// v41: ad-clip-core v7(短剧放宽占比上限;计划缓存随版本作废)。
+// v42: 弹幕 /api/danmaku/ 一律直达不缓存。策略4 把空弹幕(服务器发的是 no-store,Cache API 不认)也存了,之后再开这一集,
+//      服务器 4 秒内没回(慢平台现抓要几十秒)就回这份旧的空弹幕 —— 服务器早抓到了也看不到(《嫁金钗》实锤)。
+//      弹幕自带 HTTP 缓存头(非空 7 天、空 no-store),交给浏览器缓存;升版顺带清掉旧缓存里存着的空弹幕。
+// v43: 进度条缩略图预览 libs/js/seek-preview.js?v=1(defer,预缓存走 SWR)。策略1b(跨域图片 Cache First)只认 <img>/CSS 图片(destination=image):
+//      hls.js 用 XHR 取分片(destination 为空),有的资源站把 TS 分片伪装成 .png/.jpg,以前按扩展名被当台标存进 LIVE_IMG_CACHE(Cache First,
+//      最多 600 个,几 MB 一个)—— 主播放器和进度条预览的分片都一样;现在 XHR/fetch 一律不碰。老浏览器没有 Request.destination 时才按扩展名认。
+// v44: 一批新功能(追剧日历 / 自选分类行 / 语音搜索 / AI 找片 / 片单 / 评论 + 用户弹幕 / 刷短剧 / 主题)改了外壳 index.html,升版让 install 重新预缓存;
+//      预缓存评论区的剧集键脚本 libs/js/ucomm-key.js?v=1(defer,和页面同一个 ?v=)。
+// v45: 首页加了启动检测(老内核 / 电视 → 电视版 /tv/),升版让 install 重新预缓存外壳(老盒子上 4s 竞速输了会回旧外壳,又卡在「正在初始化」);
+//      电视版 /tv/ 的页面按 './tv/' 一份存(不按 ?参数 分开存),它的脚本 / 样式不进 SW(带指纹 ?v=,浏览器自己缓存)。
+// v47: 页内小图标换成 libs/img/logo-128.jpg + favicon-64.png(主线没有 v46,直接从 v45 跳到 v47;icon.png 是 2048x2048、约 400KB 的大图,不再预缓存;通知图标 / 分享卡片照旧用它)。
+// v48: 首页大段 CSS / JS 抽成带指纹的 /assets/*(先查缓存;存外壳前先把它引用的 /assets 存好,再清掉不再引用的旧文件);
+//      Font Awesome 换成只含用到图标的子集(fa-sub.css + fa-solid-sub.woff2,预缓存)。
+// v49: ad-clip-core v8(原生 HLS 剪后清单去掉假断点:probeTs 读音频 PTS + mergeCcs;计划缓存随版本作废)。
+// v50: 同地区视频测速 /api/seg-speed(拉 / 交)一律直达不缓存(每 10 分钟拉一次最新的,缓存会回放旧数字)。
+// v51: 跨域图片(策略1b:资源站封面 / 台标)8 秒还没回响应头就回 504 —— 国内连不上的图床 TCP 超时要等 20 秒以上,
+//      早点报错,页面的 error 钩子(DgImgVia / 电视版 TV.imgRetry)就早点换 CORS 代理再拉。
+const CACHE_VERSION = 'v52';   // v52: ad-filter.js 4.2 开关跟播放器统一样式;v51: 跨域图片 8 秒没回响应头 → 504(页面换 CORS 代理再拉)
 const STATIC_CACHE = 'donggua-static-' + CACHE_VERSION;
 const IMAGE_CACHE = 'donggua-images-' + CACHE_VERSION;
 const LIVE_IMG_CACHE = 'donggua-live-img-' + CACHE_VERSION;   // 📺 直播台标(跨域，多域名)
 const MAX_LIVE_IMG = 600;
+const IMG_HEAD_MS = 8000;   // v51:跨域图片等响应头最多 8 秒(见 handleLiveImage)
 
 // 静态资源（应用核心文件）
 const STATIC_URLS = [
     './',
     './index.html',
     './manifest.json',
-    './icon.png',
+    './libs/img/logo-128.jpg',
+    './libs/img/favicon-64.png',
     './libs/css/bootstrap.min.css',
     './libs/css/animate.min.css',
-    './libs/css/fontawesome.min.css',
+    './libs/css/fa-sub.css?v=d36c1942',   // Font Awesome 子集(代替 fontawesome.min.css);?v= 由 scripts/build-fa-subset.mjs 和 index.html 一起改
+    './libs/webfonts/fa-solid-sub.woff2?v=addbbf9c',   // 实心图标子集字体(约 10KB,页面 preload 它);空心 / 品牌两套用到才下,不预缓存
     './libs/js/vue.global.prod.min.js',
     './libs/js/bootstrap.bundle.min.js',
     './libs/js/hls.min.js?v=1.1.5-lc1',
     './libs/js/kz-titlematch.js?v=1',   // v29: defer 脚本必须预缓存走 SWR,否则弱网下 Network-First 会拖住其后的 DPlayer/DOMContentLoaded
-    './libs/js/ad-clip-core.js?v=6',    // v30: 同上(defer);v31: 判定核心 v2(加时间戳信号);v33: v4(多组插播 + probeTs);v34: v5(播放前剪清单);v35: v6
-    './libs/js/ad-filter.js?v=4.0',     // v33: 与页面引用同一个 ?v=(静态库改为先按完整 URL 匹配)
+    './libs/js/ad-clip-core.js?v=8',    // v30: 同上(defer);v31: 判定核心 v2(加时间戳信号);v33: v4(多组插播 + probeTs);v34: v5(播放前剪清单);v35: v6;v49: v8
+    './libs/js/ad-filter.js?v=4.2',     // v33: 与页面引用同一个 ?v=(静态库改为先按完整 URL 匹配)
     './libs/js/qrcode-generator.min.js?v=2.0.4',   // v39: 截帧分享的二维码库(按需加载;?v= 与 index.html 的 _loadQrLib 一致)
+    './libs/js/seek-preview.js?v=1',   // v43: 进度条缩略图预览(defer;?v= 与 index.html 一致)
+    './libs/js/ucomm-key.js?v=1',      // v44: 评论 / 用户弹幕的剧集键(defer;?v= 与 index.html 一致)
     './libs/js/DPlayer.min.js'
 ];
 
@@ -67,13 +90,92 @@ const IMAGE_HOSTS = [
 // 500张缓存估算占用 30MB 空间
 const MAX_IMAGE_CACHE = 500;
 
+// 📦 首页抽出来的外部文件 /assets/<名字>.<指纹>.css|js(server.js 出首页时从 index.html 抽的大段样式 / 脚本,见 lib/spa-assets.js):
+//    文件名带内容指纹,同一个地址内容永远不变 → 缓存优先(没有再走网络并存下)。
+//    外壳(./、./index.html)引用哪几个,就和外壳一起存:先把引用的文件存好,再换外壳,最后删掉两份外壳都不再引用的旧文件 ——
+//    顺序不能反:弱网下新外壳先写进去、旧文件删了、新文件又没下完,下次断网打开就是空壳。
+const ASSET_REF_RE = /(?:src|href)="(\/assets\/[A-Za-z0-9_.-]+\.(?:js|css))"/g;
+function shellAssets(html) {
+    const out = new Set();
+    let m;
+    ASSET_REF_RE.lastIndex = 0;
+    while ((m = ASSET_REF_RE.exec(String(html || '')))) out.add(m[1]);
+    return [...out];
+}
+// 同一个文件同时只下一次(页面自己要的 + 存外壳时补的):→ { r: 响应, stored: 存进缓存没有 };网络失败才 reject
+const _assetFill = new Map();
+function fillAsset(cache, key) {
+    let p = _assetFill.get(key);
+    if (!p) {
+        p = fetch(key).then(async r => {
+            let stored = false;
+            if (r && r.status === 200 && r.type !== 'opaque') {
+                try { await cache.put(key, r.clone()); stored = true; } catch (e) { }
+            }
+            return { r, stored };
+        });
+        _assetFill.set(key, p);
+        const done = () => _assetFill.delete(key);
+        p.then(done, done);
+    }
+    return p;
+}
+async function handleAsset(request) {
+    const key = new URL(request.url).pathname;
+    const cache = await caches.open(STATIC_CACHE);
+    const hit = await cache.match(key);
+    if (hit) return hit;
+    try {
+        const { r } = await fillAsset(cache, key);
+        return r.clone();
+    } catch (e) {
+        return new Response('', { status: 503 });   // 断网又没存过:页面上的 onerror 会重开一次
+    }
+}
+// 两份外壳(./、./index.html)都不再引用的 /assets/ 旧文件删掉
+async function pruneAssets(cache) {
+    const keep = new Set();
+    for (const k of ['./', './index.html']) {
+        const r = await cache.match(k);
+        if (r) shellAssets(await r.text()).forEach(p => keep.add(p));
+    }
+    const keys = await cache.keys();
+    await Promise.all(keys.map(req => {
+        const p = new URL(req.url).pathname;
+        return p.startsWith('/assets/') && !keep.has(p) ? cache.delete(req) : null;
+    }));
+}
+// 网络优先拿到的新外壳:引用的文件都存上了才写外壳(存不全就留着旧外壳 + 旧文件,它们是配套的),再清旧文件
+async function storeShell(cache, key, resp) {
+    const refs = shellAssets(await resp.clone().text());
+    const have = await Promise.all(refs.map(k => cache.match(k)));
+    const missing = refs.filter((k, i) => !have[i]);
+    if (missing.length) {
+        const got = await Promise.all(missing.map(k => fillAsset(cache, k)));
+        if (!got.every(x => x.stored)) return;
+    }
+    await cache.put(key, resp);
+    await pruneAssets(cache);
+}
+
 self.addEventListener('install', event => {
     // console.log('[SW] Installing v17...');
     event.waitUntil(
         caches.open(STATIC_CACHE)
-            .then(cache => {
+            .then(async cache => {
                 // console.log('[SW] Caching static assets');
-                return cache.addAll(STATIC_URLS);
+                await cache.addAll(STATIC_URLS);
+                // 📦 两份外壳引用的 /assets/ 文件一起存(断网打开时外壳和它那一版的脚本样式都在);存好了再删不再用的旧文件
+                const refs = new Set();
+                for (const k of ['./', './index.html']) {
+                    const r = await cache.match(k);
+                    if (r) shellAssets(await r.text()).forEach(p => refs.add(p));
+                }
+                const list = [...refs];
+                const have = await Promise.all(list.map(k => cache.match(k)));
+                const missing = list.filter((k, i) => !have[i]);
+                if (missing.length) await cache.addAll(missing);
+                await pruneAssets(cache);
             })
     );
     // 强制立即激活新版本，不等待旧版本关闭
@@ -115,6 +217,8 @@ self.addEventListener('fetch', event => {
     if (url.origin === self.location.origin && url.pathname.startsWith('/api/kz/')) return;
     // ⑤ 站点测速 /api/check:探测结果不能被策略4缓存、在 4s 竞速/断网时陈旧回放(会吞掉 transient、把超时写成 12h 死亡记录)(v32)
     if (url.origin === self.location.origin && url.pathname === '/api/check') return;
+    // ⑤b 弹幕 /api/danmaku/:空的(no-store)不能存、更不能在 4s 竞速里回放;非空的浏览器按 7 天缓存头自己存(v42)
+    if (url.origin === self.location.origin && url.pathname.startsWith('/api/danmaku/')) return;
     // ⑥ sw.js 自己(含 ?check= 之类的探测):永远直达服务器,绝不进缓存(v33)
     if (url.origin === self.location.origin && url.pathname === '/sw.js') return;
     // ⑦ 剪掉插播后的清单托管 /api/hls/cut/<id>.m3u8:一次性地址,直达服务器(v34)
@@ -122,9 +226,17 @@ self.addEventListener('fetch', event => {
     // ⑧ 按用户/站长的数据一律直达、不进缓存(v36):站长后台接口带全站用户数据(缓存键不含 X-Admin-Token,弱网/断网会被
     //    不鉴权回放)、历史/设置/求片/统计是每个人自己的(退出登录后还留在 Cache Storage)。缓存审计 P1-1。
     //    v37:收藏(/api/favorites 与 /api/favorites/*)、推送(/api/push/*)同理;(\/|$) 让不带子路径的 /api/favorites 也算
-    if (url.origin === self.location.origin && /^\/api\/(admin|requests|history|settings|stats|auth|favorites|push)(\/|$)/.test(url.pathname)) return;
+    if (url.origin === self.location.origin && /^\/api\/(admin|requests|history|settings|stats|auth|favorites|push|seg-speed)(\/|$)/.test(url.pathname)) return;
     //    带 token 参数的请求(config?token=…)同理:按用户的,不缓存
     if (url.origin === self.location.origin && url.pathname.startsWith('/api/') && url.searchParams.has('token')) return;
+    // ⑨ 电视版的脚本 / 样式(/tv/*.js|css,带内容指纹 ?v=):交给浏览器 HTTP 缓存,不进 SW(v45)
+    if (url.origin === self.location.origin && url.pathname.startsWith('/tv/') && event.request.mode !== 'navigate' && /\.(js|css)$/.test(url.pathname)) return;
+
+    // 策略0:首页抽出来的外部文件 /assets/*(带内容指纹)- Cache First,没有再走网络并存下(见上面 handleAsset)
+    if (url.origin === self.location.origin && url.pathname.startsWith('/assets/') && event.request.method === 'GET') {
+        event.respondWith(handleAsset(event.request));
+        return;
+    }
 
     // 策略1：TMDB 图片 (包含官方域名和本地反代) - Cache First
     if (IMAGE_HOSTS.some(host => url.hostname.includes(host)) || url.pathname.startsWith('/api/tmdb-image')) {
@@ -133,8 +245,10 @@ self.addEventListener('fetch', event => {
     }
 
     // 📺 策略1b：直播台标等【跨域图片】- Cache First(台标在 tb.zbds.top/github 等多个域，按"图片请求"统一缓存)
+    //    v43:只认真正的图片请求。XHR/fetch(destination 为 '')一律不接 —— hls.js 取的 .png/.jpg 伪装分片(主播放器和进度条预览)不能进缓存;
+    //    destination 是 undefined(老浏览器不支持)才退回按扩展名认
     if (url.origin !== self.location.origin &&
-        (event.request.destination === 'image' || /\.(png|jpe?g|webp|gif|svg)(\?|$)/i.test(url.pathname))) {
+        (_dest === 'image' || (_dest === undefined && /\.(png|jpe?g|webp|gif|svg)(\?|$)/i.test(url.pathname)))) {
         event.respondWith(handleLiveImage(event.request));
         return;
     }
@@ -160,20 +274,23 @@ self.addEventListener('fetch', event => {
         event.respondWith((async () => {
             const cache = await caches.open(STATIC_CACHE);
             const isSpaRoot = event.request.mode === 'navigate' && url.pathname === '/';
+            const isTvRoot = event.request.mode === 'navigate' && (url.pathname === '/tv/' || url.pathname === '/tv');   // v45:电视版存一份
             // ⚠️ /?play=…(不带 _spa)对微信/QQ/微博等内置浏览器(server.js isSocialCrawler 认它们)回的是分享预览页(跳转到 &_spa=1),
             //    不是 SPA —— 绝不能写进外壳键,否则离线/弱网时外壳变成跳转页、来回跳(审查实测)
             const mayBeSharePage = isSpaRoot && url.searchParams.has('play') && !url.searchParams.has('_spa');
-            const key = isSpaRoot ? './' : event.request;
+            const key = isSpaRoot ? './' : isTvRoot ? './tv/' : event.request;
             const network = fetch(event.request).then(response => {
                 // ⚠️ 只缓存完整的 200 响应:206(分片)会让 cache.put 抛异常、opaque 无法校验 —— 一律跳过
                 if (response && response.status === 200 && response.type !== 'opaque' && !mayBeSharePage) {
-                    try { cache.put(key, response.clone()).catch(() => { }); } catch (e) { }
+                    // 📦 首页外壳:和它引用的 /assets/ 文件一起存(storeShell);别的页面照旧直接存
+                    if (key === './') { try { event.waitUntil(storeShell(cache, key, response.clone()).catch(() => { })); } catch (e) { } }
+                    else { try { cache.put(key, response.clone()).catch(() => { }); } catch (e) { } }
                 }
                 return response;
             });
             const cached = isSpaRoot
                 ? ((await cache.match('./')) || (await cache.match('./index.html')))
-                : await cache.match(event.request);
+                : isTvRoot ? await cache.match('./tv/') : await cache.match(event.request);
             if (cached) {
                 // 计时要算到整页下载完(~1MB):只等到响应头就交出去,弱网下页面会卡在半截,还不如用缓存
                 const usable = network.then(r => {
@@ -319,8 +436,11 @@ async function handleLiveImage(request) {
     const cache = await caches.open(LIVE_IMG_CACHE);
     const cached = await cache.match(request);
     if (cached) return cached;
+    // v51:8 秒还没回响应头就放弃(只管到响应头:拿到头就清掉计时,图片正文照常慢慢下)
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctl ? setTimeout(() => ctl.abort(), IMG_HEAD_MS) : 0;
     try {
-        const response = await fetch(request);
+        const response = await fetch(request, ctl ? { signal: ctl.signal } : undefined);
         if (response && (response.status === 200 || response.type === 'opaque')) {
             try { cache.put(request, response.clone()); } catch (e) { }
             trimCache(cache, MAX_LIVE_IMG);
@@ -328,6 +448,8 @@ async function handleLiveImage(request) {
         return response;
     } catch (e) {
         return new Response('', { status: 504 });
+    } finally {
+        clearTimeout(timer);
     }
 }
 

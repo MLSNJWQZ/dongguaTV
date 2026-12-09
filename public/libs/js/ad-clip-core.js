@@ -1,6 +1,7 @@
 /*!
- * ad-clip-core.js v6 —— 插播广告判定(纯函数,零依赖,ES2017,UMD:浏览器 window.AdClipCore / Node require)。
+ * ad-clip-core.js v8 —— 插播广告判定(纯函数,零依赖,ES2017,UMD:浏览器 window.AdClipCore / Node require)。
  * 不碰 DOM、不碰 hls 实例;运行时包装在 public/index.html 的 window.adClipSkip,回归测试 scripts/adclip-test.mjs。
+ * v8:probeTs 多读首个音频 PTS(apts);mergeCcs 找出剪后清单里的假断点,cutPlaylist 可以不输出它们(只给原生 HLS:iPad 在假断点上顿声音)。
  *
  * 为什么要它:CF Worker 只能按清单删插播(看 DISCONTINUITY 分组的时长/目录/域名)。如意(rycj)把 20-22 秒的棋牌广告
  *   重新切成和正片一样的"每 5/6 片一个 DISCONTINUITY"块藏在正片中间,清单层面与正片无从区分(EXTINF 全整数的组正片里也有)。
@@ -18,7 +19,8 @@
  *   P 模式(时间戳):分辨率与主相同,但首帧 PTS 重新开始(+ 后面接着同一时钟的组,电影天堂一支广告切成两组)且前后架桥成立。
  *   片头(第一组):只在"刚开始播、没拖动过"时、≤15s 才跳(R 模式);片尾(最后一组):必须 PTS 重新开始、≤25s。
  *   左侧未知(拖进/续看落在段中):必须 PTS 重新开始 + 更强的主分辨率证据。
- *   段长 ≤60s、≤全片 10%;已知内容里非主分辨率 / 重新开始的组合计 >12% → 熔断不跳(片源本身就花)。
+ *   段长 ≤60s、≤全片 10%(短剧 <10 分钟且分辨率不同 + PTS 重新开始时放宽到 35%:如意《折腰》86 集每集 1.5-5 分钟,22s 广告占 14-26%);
+ *   已知内容里非主分辨率 / 重新开始的组合计 >12% → 熔断不跳(片源本身就花)。
  *
  * 输入:
  *   groups  = groupsFromFrags(hls 的 level details.fragments) —— 按 cc 切出的连续组
@@ -38,6 +40,8 @@
         landPad: 0.1,        // 落点 = 插播段后第一组起点 + 0.1s(躲 DISCONTINUITY 交界的音视频小空洞)
         maxRun: 60,          // 一段插播最长(实测 5.25-44s)
         maxRunFrac: 0.10,    // 也不得超过全片 10%(实测单段最多 4.3%)
+        shortEp: 600,        // 短剧:整集 <10 分钟时,分辨率不同 + PTS 重新开始的段放宽到 shortRunFrac(证据够强,时长占比本来就高)
+        shortRunFrac: 0.35,
         minRun: 0.5,         // 太短的不值得 seek
         minMainKnown: 30,    // 主分辨率至少已确认 30s
         mainVsRun: 2,        // 且至少是候选段的 2 倍
@@ -54,7 +58,8 @@
         clockTol: 0.5,       // 相邻两组 PTS 偏移差 ≤0.5s = 同一时钟(实测同一支广告/同一段正片的组之间差 0.000s)
         fuseShare: 0.12,     // 已知内容里"非主分辨率 + PTS 重新开始"合计占比上限
         fuseMinKnown: 300,   //   已知 ≥300s 才启用熔断(太少时占比没意义,交给证据规则)
-        maxCutShare: 0.15    // planCuts:整集剪掉的总时长上限(实测单集插播合计最多 ~4%)
+        maxCutShare: 0.15,   // planCuts:整集剪掉的总时长上限(实测单集插播合计最多 ~4%)
+        shortCutShare: 0.35  //   短剧同样放宽
     };
 
     // hls.js 的 fragments → 按 cc 切成连续组。必须用 hls 实例里的【活】Fragment(FRAG_PARSED 后 start 会按 PTS 修正:
@@ -229,7 +234,7 @@
 
         if (run.dur < o.minRun) return out('none', 'too-short');
         if (run.dur > o.maxRun) return out('none', 'too-long');
-        if (run.dur > o.maxRunFrac * total) return out('none', 'too-large-share');
+        if (run.dur > ((total < o.shortEp && mode === 'res' && restart(groups[g0])) ? o.shortRunFrac : o.maxRunFrac) * total) return out('none', 'too-large-share');
 
         // 片头:只在刚开始播(没拖动/续看)时跳,且 ≤15s;PTS 帮不上(正片自己也从 ~1.4s 开始)。动画 OP、片头 logo 多在 15s 以上
         if (atStart) {
@@ -321,7 +326,7 @@
             m.start = groups[m.g0].start; m.end = groups[m.g1].end; m.dur = m.end - m.start;
             cut += m.dur;
         });
-        if (!(total > 0) || cut > (o.maxCutShare || 0.15) * total) return [];
+        if (!(total > 0) || cut > (total < o.shortEp ? o.shortCutShare : (o.maxCutShare || 0.15)) * total) return [];
         return merged;
     }
 
@@ -408,17 +413,45 @@
         return Math.abs(last.pts - first.pts - delta) <= tol;
     }
 
+    // 假断点(原生 HLS 用):剪后清单里相邻的两组(中间剪掉的不算),后一组首片 PTS = 前一组首片 PTS + 前一组时长 —— 时间轴原样接上,
+    //   这个 DISCONTINUITY 就是假的。Safari / iPad 原生 HLS 在假断点上会把声音顿一下(断点后音频比画面早 50-80ms 开始,
+    //   hls.js 按每个 cc 重新对齐所以电脑上没事):如意 / dytt 这种"每 5-6 片一个标记"的定长切块,一集上百个全是假的;
+    //   剪掉插播的接缝(剪的前提就是两边架得上桥)也是假的。返回这些组的 cc(交给 cutPlaylist 去掉它们前面的标记)。
+    //   条件:两组首片都探到了、视频 PTS 接得上(容差 0.3s + 0.15% 组长:EXTINF 写 2.000 实际 2.002 的累计漂移);两边都读到音频 PTS 时
+    //   音频也要接得上;编码(avc / hevc)要一样;分辨率都知道时必须相同(sameRes)。缺任何一样 → 照留标记(宁可多顿一下,不能让播放器拿着跳变的时间戳硬播)。
+    //   groups = parseMedia().groups;probeOf(cc) → probeTs 结果或 undefined;cutCcs = 要剪掉的 cc(数组)。
+    function mergeCcs(groups, probeOf, cutCcs) {
+        var cut = {}, out = [], prev = null;
+        (cutCcs || []).forEach(function (c) { cut[c] = 1; });
+        for (var i = 0; i < (groups || []).length; i++) {
+            var g = groups[i];
+            if (cut[g.cc]) continue;
+            if (prev) {
+                var a = probeOf(prev.cc), b = probeOf(g.cc), d = prev.end - prev.start, tol = 0.3 + 0.0015 * d;
+                var ok = !!(a && b && isFinite(a.pts) && isFinite(b.pts)) && Math.abs(b.pts - a.pts - d) <= tol;
+                if (ok && a.apts != null && b.apts != null) ok = Math.abs(b.apts - a.apts - d) <= tol;
+                if (ok && a.codec && b.codec) ok = a.codec === b.codec;   // H.264 ↔ HEVC 换编码必须留标记
+                if (ok && a.width > 0 && b.width > 0) ok = sameRes(a.width + 'x' + a.height, b.width + 'x' + b.height);
+                if (ok) out.push(g.cc);
+            }
+            prev = g;
+        }
+        return out;
+    }
+
     // 把媒体清单里属于 cutCcs 的分片(连同它们前面的标签:EXTINF / DISCONTINUITY …)删掉,其余原样保留;分片地址一律改成绝对地址
     //   (剪后的清单会从 blob: / 本站地址加载,相对地址会解析错)。cc 计数与 hls.js 相同(DISCONTINUITY-SEQUENCE 起,每个 DISCONTINUITY +1)。
+    //   mergeCcs(可选)= 这些组前面的 DISCONTINUITY 不再输出(见 mergeCcs;只有原生 HLS 通道传 —— hls.js 的 cc 编号不能变)。
     //   加密 / fMP4(EXT-X-MAP)/ BYTERANGE 清单不处理(返回 null):KEY/MAP 是"之后都生效"的状态标签,删块会把它们一起删掉。
-    function cutPlaylist(text, baseUrl, cutCcs) {
+    function cutPlaylist(text, baseUrl, cutCcs, mergeCcs) {
         if (typeof text !== 'string') return null;
         text = text.replace(/^﻿/, '');   // BOM 不剥会把第一行 "#EXTM3U" 当成分片地址
         if (!/^\s*#EXTM3U/.test(text) || !/#EXT-X-ENDLIST/i.test(text)) return null;
         if (/#EXT-X-KEY:(?![^\n]*METHOD=NONE)/i.test(text) || /#EXT-X-MAP|#EXT-X-BYTERANGE/i.test(text)) return null;
-        var drop = {};
+        var drop = {}, merge = {};
         (cutCcs || []).forEach(function (c) { drop[c] = 1; });
-        var lines = text.split(/\r?\n/), head = [], out = [], pend = [], cc = 0, seenSeg = false, removed = 0, removedDur = 0, kept = 0, dur = 0, endTags = [];
+        (mergeCcs || []).forEach(function (c) { merge[c] = 1; });
+        var lines = text.split(/\r?\n/), head = [], out = [], pend = [], cc = 0, seenSeg = false, removed = 0, removedDur = 0, kept = 0, dur = 0, endTags = [], merged = 0, lastCc = null;
         var m = text.match(/#EXT-X-DISCONTINUITY-SEQUENCE:(\d+)/i);
         if (m) cc = +m[1];
         for (var i = 0; i < lines.length; i++) {
@@ -436,24 +469,33 @@
             var abs;
             try { abs = new URL(l, baseUrl).href; } catch (e) { return null; }
             if (drop[cc]) { removed++; removedDur += dur; }
-            else { for (var j = 0; j < pend.length; j++) out.push(pend[j]); out.push(abs); kept++; }
+            else {
+                // 这组在输出里的第一片、且它前面的断点是假的 → 标记不输出(组内后面的分片本来就没有标记)
+                var dropDisc = merge[cc] && cc !== lastCc && kept > 0;
+                for (var j = 0; j < pend.length; j++) {
+                    if (dropDisc && /^#EXT-X-DISCONTINUITY(?!-)/i.test(pend[j])) { merged++; continue; }
+                    out.push(pend[j]);
+                }
+                out.push(abs); kept++; lastCc = cc;
+            }
             pend = []; dur = 0;
         }
         if (!kept) return null;   // 绝不交出 0 分片清单(worker 保险丝同理)
-        return { text: head.concat(out, endTags.length ? endTags : ['#EXT-X-ENDLIST']).join('\n') + '\n', removed: removed, removedDur: removedDur, kept: kept };
+        return { text: head.concat(out, endTags.length ? endTags : ['#EXT-X-ENDLIST']).join('\n') + '\n', removed: removed, removedDur: removedDur, kept: kept, merged: merged };
     }
 
     // ===== 浏览器原生 HLS(iOS/iPadOS/Safari)用:从分片开头几 KB 里读出首帧视频 PTS 与分辨率 =====
     //   原生播放器不给页面任何分片信息(没有 hls.js 的 INIT_PTS_FOUND / FRAG_PARSING_INIT_SEGMENT),只能自己取每组首个分片的
     //   前 16KB 解析 MPEG-TS:PAT → PMT → 视频 PID → 第一个 PES 的 PTS;H.264 再从该 PES 的 SPS 算宽高(与 hls.js 同一算法)。
-    //   返回 { pts(秒), width, height, codec('avc'|'hevc'|'') } 或 null(不是 TS / 加密 / 数据不够)。
+    //   返回 { pts(秒), width, height, codec('avc'|'hevc'|''), apts(首个音频 PES 的 PTS,秒;头里没有音频 PES 时为 null) }
+    //   或 null(不是 TS / 加密 / 数据不够)。apts 给 mergeCcs 用:去掉假断点前音频也要接得上。
     function probeTs(buf) {
         var b = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
         var n = b.length, start = -1, i;
         // 同步字节:允许前面有伪装头(如分片伪装成 PNG),与 hls.js 一样在前 1000 字节内找连续三个 0x47
         for (i = 0; i < Math.min(1000, n - 376); i++) if (b[i] === 0x47 && b[i + 188] === 0x47 && b[i + 376] === 0x47) { start = i; break; }
         if (start < 0) return null;
-        var pmtPid = -1, vPid = -1, vType = 0, pts = null, es = [], esLen = 0, collecting = false;
+        var pmtPid = -1, vPid = -1, vType = 0, aPid = -1, pts = null, apts = null, es = [], esLen = 0, collecting = false, vDone = false;
         for (var p = start; p + 188 <= n; p += 188) {
             if (b[p] !== 0x47) break;
             var pusi = (b[p + 1] & 0x40) !== 0, pid = ((b[p + 1] & 0x1f) << 8) | b[p + 2], afc = (b[p + 3] >> 4) & 3;
@@ -474,12 +516,19 @@
                 var end = r + 3 + sl - 4, pil = ((b[r + 10] & 0x0f) << 8) | b[r + 11];
                 for (var s = r + 12 + pil; s + 5 <= end;) {
                     var st = b[s], epid = ((b[s + 1] & 0x1f) << 8) | b[s + 2], esil = ((b[s + 3] & 0x0f) << 8) | b[s + 4];
-                    if (st === 0x1b || st === 0x24) { vPid = epid; vType = st; break; }
+                    if (vPid < 0 && (st === 0x1b || st === 0x24)) { vPid = epid; vType = st; }
+                    else if (aPid < 0 && (st === 0x0f || st === 0x11 || st === 0x03 || st === 0x04 || st === 0x81)) aPid = epid;
                     s += 5 + esil;
                 }
-            } else if (pid === vPid && vPid >= 0) {
+            } else if (pid === aPid && aPid >= 0 && pusi && apts == null) {
+                if (b[off] === 0 && b[off + 1] === 0 && b[off + 2] === 1 && (b[off + 7] & 0x80) && off + 14 <= p + 188) {
+                    var y = off + 9;
+                    apts = (((b[y] >> 1) & 7) * 1073741824 + b[y + 1] * 4194304 + (b[y + 2] >> 1) * 32768 + b[y + 3] * 128 + (b[y + 4] >> 1)) / 90000;
+                }
+                if (vDone) break;
+            } else if (pid === vPid && vPid >= 0 && !vDone) {
                 if (pusi) {
-                    if (collecting) break;     // 第一个视频 PES 收齐了
+                    if (collecting) { vDone = true; if (apts != null || aPid < 0) break; continue; }   // 第一个视频 PES 收齐了(音频 PES 还没见到就再往后找它)
                     if (b[off] !== 0 || b[off + 1] !== 0 || b[off + 2] !== 1) continue;
                     var flags = b[off + 7], hdl = b[off + 8];
                     // PES 头跨到下一个包(适配域很长时):不读 —— 改读下一帧的 PTS 会让偏移差一帧,宁可这组不知道
@@ -492,12 +541,12 @@
                     es.push(b.subarray(off + 9 + hdl, p + 188)); esLen += p + 188 - (off + 9 + hdl);
                 } else if (collecting) {
                     es.push(b.subarray(off, p + 188)); esLen += p + 188 - off;
-                    if (esLen > 8192) break;   // SPS 在 PES 最前面,8KB 足够
+                    if (esLen > 8192) { vDone = true; if (apts != null || aPid < 0) break; }   // SPS 在 PES 最前面,8KB 足够
                 }
             }
         }
         if (pts == null) return null;
-        var outp = { pts: pts / 90000, width: 0, height: 0, codec: vType === 0x1b ? 'avc' : vType === 0x24 ? 'hevc' : '' };
+        var outp = { pts: pts / 90000, width: 0, height: 0, codec: vType === 0x1b ? 'avc' : vType === 0x24 ? 'hevc' : '', apts: apts };
         if (vType !== 0x1b) return outp;
         var data = new Uint8Array(esLen), o2 = 0;
         es.forEach(function (c) { data.set(c, o2); o2 += c.length; });
@@ -558,7 +607,7 @@
         } catch (e) { return null; }
     }
 
-    return { VERSION: 6, DEF: DEF, MIXED: MIXED, groupsFromFrags: groupsFromFrags, findGroup: findGroup, stats: stats, sameRes: sameRes, decide: decide, probeTs: probeTs,
-        planCuts: planCuts, cutPlaylist: cutPlaylist, toCutTime: toCutTime, fromCutTime: fromCutTime,
+    return { VERSION: 8, DEF: DEF, MIXED: MIXED, groupsFromFrags: groupsFromFrags, findGroup: findGroup, stats: stats, sameRes: sameRes, decide: decide, probeTs: probeTs,
+        planCuts: planCuts, cutPlaylist: cutPlaylist, mergeCcs: mergeCcs, toCutTime: toCutTime, fromCutTime: fromCutTime,
         parseMedia: parseMedia, fingerprint: fingerprint, groupConsistent: groupConsistent };
 }));

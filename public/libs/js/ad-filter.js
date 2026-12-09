@@ -205,15 +205,13 @@
         }
 
         const html = `
-            <div class="dplayer-setting-ad-filter" style="border-top: 1px solid rgba(255,255,255,0.1); margin-top: 5px; padding-top: 5px;">
-                <div class="dplayer-setting-item" style="display: flex; align-items: center; justify-content: space-between; cursor: pointer;" id="ad-filter-toggle">
+            <div class="dplayer-setting-ad-filter">
+                <div class="dplayer-setting-item" style="display: flex; align-items: center; cursor: pointer;" id="ad-filter-toggle">
                     <span class="dplayer-label">广告过滤</span>
-                    <div style="position: relative; width: 40px; height: 22px; background: ${AD_FILTER_CONFIG.enabled ? '#e50914' : 'rgba(255,255,255,0.2)'}; border-radius: 20px; transition: background 0.3s;">
-                        <div class="ad-filter-knob" style="position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; background: #fff; border-radius: 50%; transition: transform 0.3s; transform: translateX(${AD_FILTER_CONFIG.enabled ? '18px' : '0'});"></div>
-                    </div>
+                    <span class="dg-mob-toggle ${AD_FILTER_CONFIG.enabled ? 'on' : ''}"></span>
                 </div>
             </div>
-        `;
+        `;   // 开关和齿轮菜单里其它开关同一个样子(.dg-mob-toggle,颜色跟主题走,见 index.html <dg-player-skin-css>)
         settingPanel.insertAdjacentHTML('beforeend', html);
 
         // 绑定点击事件
@@ -221,12 +219,8 @@
         if (toggle) {
             toggle.addEventListener('click', () => {
                 AD_FILTER_CONFIG.enabled = !AD_FILTER_CONFIG.enabled;
-                const bg = toggle.querySelector('div');
-                const knob = toggle.querySelector('.ad-filter-knob');
-                if (bg && knob) {
-                    bg.style.background = AD_FILTER_CONFIG.enabled ? '#e50914' : 'rgba(255,255,255,0.2)';
-                    knob.style.transform = `translateX(${AD_FILTER_CONFIG.enabled ? '18px' : '0'})`;
-                }
+                const sw = toggle.querySelector('.dg-mob-toggle');
+                if (sw) sw.classList.toggle('on', AD_FILTER_CONFIG.enabled);
                 if (window.dp && window.dp.notice) {
                     window.dp.notice(AD_FILTER_CONFIG.enabled ? '🛡️ 广告过滤已开启' : '广告过滤已关闭');
                 }

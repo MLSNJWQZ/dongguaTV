@@ -48,6 +48,8 @@ try { kazumi = require('./lib/kazumi'); } catch (e) { console.warn('[Kazumi] 模
 // 🏷️ 资源站档案(clean/noburn/insert/unknown/ads 档位 + 分辨率 + 海外受限;前端显示 无广告/有插播/未评测/有水印):共享模块 lib/site-profiles(api/index.js 同一份)。
 //    只用于前端徽章与"同一可达档内"的选源偏好;加载失败/查询抛错只是不带徽章,绝不影响搜索与播放。
 let siteProfiles = null;
+let relevance = null;   // 🔎 搜索结果相关度(见 lib/search-relevance):资源站顺带返回的不相干片子不发给前端
+try { relevance = require('./lib/search-relevance'); } catch (e) { console.warn('[Relevance] 模块加载失败,搜索结果不过滤:', e.message); }
 try { siteProfiles = require('./lib/site-profiles'); } catch (e) { console.warn('[SiteProfiles] 模块加载失败,线路徽章已禁用:', e.message); }
 function profOf(site) {
     if (!siteProfiles) return undefined;   // undefined → JSON 里直接没有 site_profile 字段,前端回退 /api/sites 的 profiles 表
@@ -130,6 +132,20 @@ function userIdentity(token, label) {
     if (token && String(token).startsWith('v2board_')) return 'v2board用户#' + String(token).slice(8, 16);
     return (token ? String(token).slice(0, 12) : '匿名');
 }
+// 后台显示用的邮箱(label)只认机场令牌自己的:机场令牌 = 'v2board_' + sha256(登录邮箱小写),算得上才收,其它一律不记。
+//   以前照收客户端发来的 label:同一台设备退出机场账号、再用独立密码登录,浏览器里残留的邮箱跟着历史同步/求片发上来,
+//   别人的邮箱就贴到了独立密码那一行(后台显示成「某某邮箱 · 独立密码」);也能随手给自己那行冒充任意邮箱。
+function v2bLabelOf(token, label) {
+    if (typeof token !== 'string' || !token.startsWith('v2board_') || label == null) return '';
+    const raw = String(label), t = raw.trim();
+    if (!t || raw.length > 320) return '';
+    const h = token.slice(8);
+    // 账密登录按输入原样(没 trim)小写算令牌,/check 按面板返回的邮箱 trim 后算 —— 两种都认
+    for (const s of (t === raw ? [t] : [t, raw])) {
+        if (crypto.createHash('sha256').update(s.toLowerCase()).digest('hex') === h) return t;
+    }
+    return '';
+}
 
 // 远程配置URL
 const REMOTE_DB_URL = process.env['REMOTE_DB_URL'] || '';
@@ -153,18 +169,13 @@ const LIVE_M3U_IPTVORG = process.env['LIVE_M3U_IPTVORG'] || 'https://iptv-org.gi
 const LIVE_M3U_ZHO = process.env['LIVE_M3U_ZHO'] || 'https://iptv-org.github.io/iptv/languages/zho.m3u';
 // 自定义上游(可选)：用户有付费 IPTV 的 m3u 可设 LIVE_M3U_EXTRA(逗号分隔多个)，并入合并 → 能播什么由它决定。
 const LIVE_M3U_EXTRA = (process.env['LIVE_M3U_EXTRA'] || '').split(',').map(s => s.trim()).filter(Boolean);
-// 🏀 免费 CCTV5 / CCTV5+：第三方 redirector → 咪咕(migu)源。https + ACAO:*，海外【直连】可播
-//    (实测返回真 TS 分段、media-seq 实时递增，非 catvod 那种 backup 待机台)。仅这两个体育频道稳定可用——其余 /cctv/N 皆 404。
-//    放在合并最前 → 与上游同名 CCTV5/CCTV5+ 归并时其 https 线路(rank0)排第一被优先播，运营商死源退为兜底。源失效用 LIVE_M3U_DISABLE 连内置一起关。
-const LIVE_KAFEI_GEN = [
-    { name: 'CCTV5', group: '体育', url: 'https://live.666666.zip/cctv/5.m3u8' },
-    { name: 'CCTV5+', group: '体育', url: 'https://live.666666.zip/cctv/5p.m3u8' },
-];
+// 原来内置的免费 CCTV5 / CCTV5+ 源 2026-11-30 域名失效，已删。海外没找到 https + 全程 CORS 的替代
+// (官方 CDN 海外地域封、咪咕 Cloudflare 连不上、能放的都是 http 运营商源)，别再加回死源。
 // 布尔型环境变量：0/false/no/off/空 都算"未开启"——JS 里 "0"/"false" 是 truthy，
 // 用户把 LIVE_TV_DISABLED=0 当"不禁用"填时曾把整个直播关掉(线上事故:首页直播频道消失)。
 const envFlag = (name) => { const v = String(process.env[name] ?? '').trim().toLowerCase(); return v !== '' && v !== '0' && v !== 'false' && v !== 'no' && v !== 'off'; };
 const LIVE_TV_ENABLED = !envFlag('LIVE_TV_DISABLED');
-// LIVE_M3U_DISABLE=1：关掉所有内置上游(vbskycn/iptv-org/国际/内置CCTV5源)，只用 LIVE_M3U_EXTRA 自定义源。
+// LIVE_M3U_DISABLE=1：关掉所有内置上游(vbskycn/iptv-org/国际)，只用 LIVE_M3U_EXTRA 自定义源。
 const LIVE_BUILTIN = !envFlag('LIVE_M3U_DISABLE');
 // 后台验证：每次刷新后通过 worker(http源)/直连(https源)实测每个频道首条线路能否播，标 ok 并把能播的排前。
 // 不删频道(全列出),只标记+排序。设 LIVE_NO_VALIDATE=1 关闭(纯全列出、不打 worker)。
@@ -206,6 +217,10 @@ function getClientIP(req) {
         req.socket?.remoteAddress ||
         '';
 }
+// 📶 各国视频测速共享(lib/seg-speed)要知道「这个请求真是经 Cloudflare 转来的吗」才敢认 CF-IPCountry。
+//   main 没有 v2b 那套按「这一跳是谁」认 IP 的逻辑(getClientIP 直接信头),认不出真假 —— 默认不按国家分(整个站一个池子,
+//   自己部署的站本来多半是同一地区的人在用);部署在 Cloudflare 后面、源站不让直连的,设 SEG_SPEED_TRUST_CF=1 按国家分
+function viaCloudflare(req) { return process.env.SEG_SPEED_TRUST_CF === '1' && !!(req && req.headers && req.headers['cf-connecting-ip']); }
 
 /**
  * HTML 转义：用于把不可信数据(如 TMDB 标题/简介)安全地插入服务端渲染的 HTML/属性，
@@ -728,14 +743,21 @@ class CacheManager {
                         fulfill_link TEXT,
                         fulfill_note TEXT,
                         created_at INTEGER NOT NULL,
-                        updated_at INTEGER NOT NULL
+                        updated_at INTEGER NOT NULL,
+                        kind TEXT,
+                        category TEXT,
+                        ctx TEXT,
+                        ip_hash TEXT
                     )
                 `);
                 // 求片：为帮站长准确找片新增的可选字段(年份/外文名又名/导演主演)。
+                // 📣 反馈中心(同一张表):kind 类型(request 求片 / playback 播放问题 / other 其他建议;老行为空 = 求片)、
+                //   category 播放问题的具体问题、ctx 自动带上的播放信息(JSON)、ip_hash 访客限流用(IP 加盐哈希,不存原 IP)。
                 // 用幂等 ALTER 给【已存在】的旧表补列(SQLite 列已存在会抛错→吞掉即可)，免破坏旧数据。
-                for (const col of ['year', 'aka', 'cast_info']) {
+                for (const col of ['year', 'aka', 'cast_info', 'kind', 'category', 'ctx', 'ip_hash']) {
                     try { this.db.exec(`ALTER TABLE content_requests ADD COLUMN ${col} TEXT`); } catch (e) { /* 列已存在 */ }
                 }
+                this.db.exec(`CREATE INDEX IF NOT EXISTS idx_req_ip ON content_requests(ip_hash, created_at)`);
 
                 // 用户统计/封禁：站长后台据此看每个用户的活跃/封禁。观看数据另从 user_history 现算。
                 this.db.exec(`
@@ -898,6 +920,59 @@ app.use(compression({
 }));
 
 app.use(cors());
+// 📶 各国视频测速共享(lib/seg-speed):浏览器测到的各资源站视频速度 / 码率需要交上来,按国家汇总,同一国家第一次来的人打开剧就能直接挑最快的线路。
+//    只在内存(重启清空,样本本来 1 小时就过期);服务器【绝不】替客户端拉清单 / 测视频,只汇总交上来的数。不登录也能用(没登录的人一样要选线)。
+//    国家 = CF-IPCountry,只在请求真经 Cloudflare 转来时才认(viaCloudflare,同 getClientIP 的信任链),否则 / 没这个头(本机开发)一律 'XX'。
+//    上报者 = ipKey 加进程内随机盐的哈希(模块里做,原始 IP 不存);同一 IP 只占一票,至少 2 个不同 IP 报过的站才给出中位数。
+//    站名只收站点表里有的(60 秒刷新一次的 key 集合;读不出站点表时只靠格式校验)。
+//   GET  /api/seg-speed        → { country, ttl: 秒, minReporters, sites: { 站: { kbps, need, n } } }(no-store,按国家不同不能让 CDN 缓存)
+//   POST /api/seg-speed/report { items: [{ k: 站, kbps, need, src: 'probe'|'play' }] }(最多看前 60 条)→ 一律 204
+//    这两条注册在全局 JSON 解析和通用限流前面,各自单独按 ipKey 限次:读 120 次/分钟(超了 429),报 20 次/分钟(超了也 204、只是不记);
+//    上报 body 任何 Content-Type 都按文本读(sendBeacon 发 text/plain),≤ 16KB,写坏了 / 太大 → 不记、照样 204
+const SEG_SPEED_TTL_MS = 3600 * 1000, SEG_SPEED_MIN_REPORTERS = 2;
+let _segSiteKeys = null, _segSiteKeysAt = 0;
+function segSiteKnown(k) {
+    const t = Date.now();
+    if (!_segSiteKeys || t - _segSiteKeysAt > 60 * 1000) {
+        try { _segSiteKeys = new Set(allSites().map(s => s && s.key).filter(Boolean)); _segSiteKeysAt = t; }
+        catch (e) { if (!_segSiteKeys) return true; _segSiteKeysAt = t; }   // 站点表读不出来:有旧表用旧表,从没读到过就只靠格式校验
+    }
+    return _segSiteKeys.has(k);
+}
+let segSpeedLib = null, segSpeed = null;
+try {
+    segSpeedLib = require('./lib/seg-speed');
+    segSpeed = segSpeedLib.createSegSpeedStore({ ttlMs: SEG_SPEED_TTL_MS, minReporters: SEG_SPEED_MIN_REPORTERS, isSite: segSiteKnown });
+} catch (e) { segSpeedLib = segSpeed = null; console.warn('[SegSpeed] 模块加载失败,测速共享已停用(读接口回空表):', e.message); }
+const segCountry = (req) => (viaCloudflare(req) ? String(req.headers['cf-ipcountry'] || '') : '');
+const segSpeedReadLimiter = require('express-rate-limit')({
+    windowMs: 60 * 1000, max: 120, standardHeaders: false, legacyHeaders: false, keyGenerator: (req) => ipKey(req),
+    handler: (req, res) => { res.set('Cache-Control', 'no-store'); res.status(429).json({ error: 'rate' }); }
+});
+const segSpeedReportLimiter = require('express-rate-limit')({
+    windowMs: 60 * 1000, max: 20, standardHeaders: false, legacyHeaders: false, keyGenerator: (req) => ipKey(req),
+    handler: (req, res) => { res.set('Cache-Control', 'no-store'); res.status(204).end(); }
+});
+app.get('/api/seg-speed', segSpeedReadLimiter, (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const country = segSpeedLib ? segSpeedLib.normCountry(segCountry(req)) : 'XX';
+    let sites = {};
+    // 同地区测速共享只给登录的人(配了访问密码时):没登录的拿空表
+    if (segSpeed && memberOrOpen(reqToken(req))) { try { sites = segSpeed.snapshot(country); } catch (e) { sites = {}; } }
+    res.json({ country, ttl: Math.round(SEG_SPEED_TTL_MS / 1000), minReporters: SEG_SPEED_MIN_REPORTERS, sites });
+});
+const segSpeedText = express.text({ type: () => true, limit: '16kb' });
+app.post('/api/seg-speed/report', segSpeedReportLimiter, (req, res, next) => segSpeedText(req, res, (err) => { if (err) req.body = null; next(); }), (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (segSpeed && typeof req.body === 'string' && req.body) {
+        try {
+            const b = JSON.parse(req.body);
+            // 只收登录的人交的(正文里带 token)
+            if (b && Array.isArray(b.items) && memberOrOpen(typeof b.token === 'string' ? b.token : '')) segSpeed.report(segCountry(req), ipKey(req), b.items);
+        } catch (e) { /* 写坏了就不记 */ }
+    }
+    res.status(204).end();
+});
 app.use(bodyParser.json({ limit: '5mb' }));  // 增大限制以支持历史记录同步
 
 // ========== API 速率限制 ==========
@@ -950,6 +1025,30 @@ app.use(apiLimiter);
 
 // 对搜索 API 应用更严格的限流
 app.use('/api/search', searchLimiter);
+// 🔍 没登录的搜索降级(配了访问密码时;没配的站照旧):只搜站长排在前面的一部分资源站(ANON_SEARCH_SITES:数字 = 前几个,默认 16;
+//   也可以写逗号分隔的站 key;all = 不降级),不扩词、不翻译英文片名、不纠错,番剧源(Kazumi 规则站)不搜,每 IP 每分钟最多 30 次。
+//   页面都带着令牌,这只挡不登录直接调接口的
+const ANON_SEARCH = (() => {
+    const raw = String(process.env.ANON_SEARCH_SITES == null ? '' : process.env.ANON_SEARCH_SITES).trim();
+    if (/^(all|off|false|none)$/i.test(raw)) return null;
+    if (/^\d+$/.test(raw) && +raw > 0) return { n: Math.min(500, +raw) };
+    const keys = raw.split(/[,\s]+/).filter(Boolean);
+    return keys.length && !/^\d+$/.test(raw) ? { keys: new Set(keys) } : { n: 16 };
+})();
+function searchLite(req) { return !!ANON_SEARCH && !memberOrOpen(reqToken(req)); }
+// 这个请求能搜哪些站:{ sites, lite, total }。lite = 没登录降级了
+function searchSitesFor(req, sites) {
+    if (!searchLite(req)) return { sites, lite: false, total: sites.length };
+    const pool = sites.filter(s => !(kazumi && kazumi.isKzSite(s)));
+    let out = ANON_SEARCH.keys ? pool.filter(s => ANON_SEARCH.keys.has(s.key)) : pool.slice(0, ANON_SEARCH.n);
+    if (!out.length) out = pool.slice(0, 16);   // key 全写错了:别让没登录的一个站都搜不到
+    return { sites: out, lite: true, total: sites.length };
+}
+app.use('/api/search', rateLimit({
+    windowMs: 60 * 1000, max: 30, legacyHeaders: false, keyGenerator: ipKey,
+    skip: (req) => !searchLite(req),
+    handler: (req, res) => { res.set('Cache-Control', 'no-store'); res.status(429).json({ error: '搜索太频繁了，登录后不限次数' }); }
+}));
 // 🎌 Kazumi 规则源的播放端点:/api/kz/ep(解析成 {type,url})、/api/kz/m3u8(同源清单)、/api/kz/mp4(302 签名直链)
 if (kazumi) { try { kazumi.registerRoutes(app); } catch (e) { console.warn('[Kazumi] 路由注册失败:', e.message); } }
 // ✂️ 剪掉插播后的清单托管(Safari 原生 HLS / AirPlay / 投屏用,见 lib/hls-cut):服务器只存客户端交上来的清单,自己不拉任何 m3u8。
@@ -966,12 +1065,22 @@ try {
             ipOf: ipKey,
             // 来源 = IP(+ 有效令牌):单密码站所有人共用一个令牌,只按令牌分会把"每来源 12 条"变成全站 12 条
             ownerOf: (req, body) => 'ip:' + ipKey(req) + ((body && own(body.token)) ? '|t:' + body.token : ''),
-            authorize: (token) => (token && own(token) && isBanned(token)) ? 'banned' : 'ok'
+            // 配了访问密码时只收登录的人的;没配的站照旧谁都收
+            authorize: (token) => (token && own(token) && isBanned(token)) ? 'banned' : (memberOrOpen(token) ? 'ok' : 'unauth')
         });
     }
 } catch (e) { console.warn('[HlsCut] 路由注册失败,原生 HLS 播放前去插播已禁用:', e.message); }
 // 用户令牌校验:只认 PASSWORD_HASH_MAP 自有属性(原型键 'constructor' 等曾绕过登录)
 const ownToken = (token) => typeof token === 'string' && Object.prototype.hasOwnProperty.call(PASSWORD_HASH_MAP, token);
+// 👑 会员 = 登录令牌有效、没被封,以服务器为准(前端 localStorage 里的登录状态只是缓存)。
+//   没配访问密码的站谁都算会员:以前就是谁都能用全部功能(默认部署照旧)
+function memberOk(token) { return ownToken(token) && !isBanned(token); }
+function memberOrOpen(token) { return ACCESS_PASSWORDS.length === 0 || memberOk(token); }
+// 请求里的登录令牌:?token= / JSON 正文的 token(只认字符串)
+function reqToken(req) {
+    const q = req.query && req.query.token, b = req.body && typeof req.body === 'object' ? req.body.token : undefined;
+    return typeof q === 'string' && q ? q : (typeof b === 'string' ? b : '');
+}
 // 后台发通知(收藏更新/求片结果)前的令牌闸门 —— 只管"发不发",接口鉴权仍用 ownToken;封禁在两个模块里另判。
 //   · 独立密码/主密码令牌:还在 PASSWORD_HASH_MAP 里才发(站长删了/改了这个密码 → 不再发给旧令牌)
 const notifyTokenOk = (token) => ownToken(token);
@@ -988,13 +1097,19 @@ try {
     webPush.registerRoutes(app);
 } catch (e) { console.warn('[WebPush] 模块加载失败,推送已禁用:', e.message); webPush = null; }
 // 求片状态变为 已履行/需补充/已拒绝 → 推送给提交人(单条:POST /api/requests/admin;批量:lib/user-stats 回调)。发完不等,失败只记日志
+//   📣 播放问题 / 其他建议(kind)用另一套字;访客(anon:… 令牌)没有推送订阅,sendToUser 找不到人就是空操作
 const REQ_PUSH_BODY = { fulfilled: '有结果了,点开查看', need_info: '站长需要你补充一些信息', rejected: '暂时没能找到,点开查看说明' };
+const FB_PUSH_BODY = { fulfilled: '已经处理好了,点开查看', need_info: '站长需要你补充一些信息', rejected: '站长回复了你的反馈,点开查看' };
 function notifyRequestStatus(list) {
     if (!webPush) return;
     for (const r of (Array.isArray(list) ? list : [list])) {
         if (!r || !r.user_token || r.from === r.to || !Object.prototype.hasOwnProperty.call(REQ_PUSH_BODY, r.to)) continue;
+        if (String(r.user_token).startsWith('anon:')) continue;
+        const name = String(r.name || '').slice(0, 40);
+        const kind = r.kind || 'request';
         webPush.sendToUser(r.user_token, {
-            title: '《' + String(r.name || '').slice(0, 40) + '》求片有结果了', body: REQ_PUSH_BODY[r.to],
+            title: kind === 'request' ? '《' + name + '》求片有结果了' : kind === 'playback' ? '《' + name + '》的播放问题有回复了' : '你的反馈有回复了',
+            body: (kind === 'request' ? REQ_PUSH_BODY : FB_PUSH_BODY)[r.to],
             url: '/?requests=1', tag: 'req:' + r.id
         });
     }
@@ -1064,7 +1179,409 @@ try {
     favorites.registerRoutes(app);
     favorites.start();   // 启动 60s 后第一轮,之后每 10 分钟(模块内部到下一轮事件循环才判开关,避开 TDZ)
 } catch (e) { console.warn('[Favorites] 模块加载失败,收藏与更新提醒已禁用:', e.message); favorites = null; }
+// 📚 片单(见 lib/playlists):同步账号存服务器(每人 50 个 × 每个 500 部、总共 3000 部),可设公开拿分享链接 /?list=<id>。
+//    需 sqlite;没有就只存本机(前端看 /api/config 的 playlists_enabled)。写接口按令牌 90 次/分 + 每 IP 120 次/分;
+//    公开片单每 IP 60 次/分,配了访问密码时要有效令牌
+let playlists = null;
+try {
+    playlists = require('./lib/playlists').createPlaylists({
+        db: () => REQ_DB_OK() ? cacheManager.db : null,
+        authRequired: () => ACCESS_PASSWORDS.length > 0,
+        tokenOk: ownToken,
+        isBanned: (token) => isBanned(token),
+        writeLimiter: rateLimit({ windowMs: 60 * 1000, max: 120, keyGenerator: ipKey, message: { ok: false, error: 'rate' } }),
+        readLimiter: rateLimit({ windowMs: 60 * 1000, max: 60, keyGenerator: ipKey, message: { ok: false, error: 'rate' } })
+    });
+    playlists.registerRoutes(app);
+} catch (e) { console.warn('[Playlists] 模块加载失败,片单只存本机:', e.message); playlists = null; }
+// 🔥 热门片单(见 lib/hot-playlists):首页「热门片单」一排 + 片单广场。内置种子(从豆瓣榜单 / 豆列整理好存在 seeds.json,线上不抓豆瓣)
+//    + 站长后台「片单」页从豆瓣链接 / 粘贴片名导入 + 用户把自己的片单投稿上来(同步账号,站长审核通过才上首页)。
+//    每部片对一遍站内片库(title-index),对不上的首页不显示;海报只用 TMDB 的。需 sqlite;HOT_PLAYLISTS_DISABLE=1 关。
+//    板块 / 投稿开关在后台改(存 cache.db);没改过 = 下面两个默认值(这个分支都开;main 投稿默认关:自部署一般自用)
+const HOT_PL_BOARD_DEFAULT = true;
+const HOT_PL_SUBMIT_DEFAULT = false;
+let hotPlaylists = null;
+if (!envFlag('HOT_PLAYLISTS_DISABLE')) {
+    try {
+        hotPlaylists = require('./lib/hot-playlists').createHotPlaylists({
+            db: () => REQ_DB_OK() ? cacheManager.db : null,
+            boardDefault: HOT_PL_BOARD_DEFAULT,
+            submitDefault: HOT_PL_SUBMIT_DEFAULT,
+            submitPossible: () => !!(playlists && playlists.enabled()),
+            authRequired: () => ACCESS_PASSWORDS.length > 0,
+            tokenOk: ownToken,
+            isBanned: (token) => isBanned(token),
+            adminOk: (req) => adminTokenMatch(req.headers['x-admin-token'] || (req.body && req.body.admin)),
+            identity: (token) => userIdentity(token),
+            // 投稿:只认自己的片单(lib/playlists 按令牌查)
+            userList: (token, id) => { const r = playlists && playlists._ops.publicView(id, token); return r && r.status === 200 && r.body.mine ? r.body.list : null; },
+            titleNames: (b) => (titleIndex ? titleIndex.names(b, 30) : null),
+            tmdbGet: process.env.TMDB_API_KEY ? tmdbGetServer : null,
+            httpGet: (url, o) => axios.get(url, { headers: o.headers, timeout: o.timeout, maxRedirects: 0, maxContentLength: 2 * 1024 * 1024, validateStatus: () => true }),
+            ipHash: (req) => crypto.createHash('sha256').update('hpip|' + (process.env.ADMIN_TOKEN || '') + '|' + (getClientIP(req) || req.ip || '')).digest('hex').slice(0, 16),
+            writeLimiter: rateLimit({ windowMs: 60 * 1000, max: 20, keyGenerator: ipKey, message: { ok: false, error: 'rate' } }),
+            readLimiter: rateLimit({ windowMs: 60 * 1000, max: 120, keyGenerator: ipKey, message: { ok: false, error: 'rate' } }),
+            log: (...a) => console.warn('[HotPl]', ...a)
+        });
+        hotPlaylists.registerRoutes(app);
+        hotPlaylists.start();
+    } catch (e) { console.warn('[HotPl] 模块加载失败,首页没有热门片单:', e.message); hotPlaylists = null; }
+}
 
+// 💬 评论 + 用户弹幕(见 lib/comments):登录的同步账号能发评论 / 回复 / 点赞 / 举报,播放器发的弹幕存下来给同一集的所有人
+//    (播放器经 danmaku.addition 取 /api/udanmaku/v3/,和平台弹幕合进一个列表);站长后台「评论」页隐藏 / 删除 / 封作者 / 改屏蔽词。
+//    需 CACHE_TYPE=sqlite(否则 /api/config.comments_enabled=false,前端整块不显示);COMMENTS_DISABLE=1 关。
+// 🤖 审核钩子:每条评论 / 弹幕过了屏蔽词之后调一次 reviewText(text, ctx) —— 回 { action:'allow' } 照常发、'reject' 拒收(提示没通过审核)、
+//    'hold' 收下但只给作者自己看(站长后台「已隐藏」里能看到原因、恢复)。超过 4 秒或出错一律放行。
+//    ctx = { kind:'comment'|'reply'|'danmaku', token, title, ep }。
+//    配了 Workers AI 就交给 AI 审(lib/comments createAiReviewer,在下面 Workers AI 一节建好):模型在后台「AI 模型」页「评论审核」选,
+//    默认 gemma-4(最便宜)。COMMENT_AI_REVIEW=0 关(只剩屏蔽词);COMMENT_AI_DAILY_LIMIT 每天最多审几条(默认 CF_AI_DAILY_LIMIT 的一半)。
+let commentReviewer = null;
+async function reviewText(text, ctx) { return commentReviewer ? commentReviewer.review(text, ctx) : { action: 'allow' }; }
+const COMMENTS_ENABLED = !envFlag('COMMENTS_DISABLE');
+let comments = null;
+try {
+    if (COMMENTS_ENABLED) {
+        comments = require('./lib/comments').createComments({
+            db: () => REQ_DB_OK() ? cacheManager.db : null,
+            authRequired: () => ACCESS_PASSWORDS.length > 0,
+            tokenOk: ownToken,
+            tokenInfo: (token) => ownToken(token) ? PASSWORD_HASH_MAP[token] : null,
+            isBanned: (token) => isBanned(token),
+            adminAuthed: (req) => adminAuthed(req),
+            identity: (token, label) => userIdentity(token, label),
+            reviewText: (text, ctx) => reviewText(text, ctx),
+            reviewStatus: () => commentReviewer ? commentReviewer.status()
+                : { enabled: false, why: !cfAi.enabled() ? '没配 Workers AI(CF_AI_ACCOUNT_ID / CF_AI_TOKEN)' : !COMMENT_AI_REVIEW ? 'COMMENT_AI_REVIEW=0 关了' : 'AI 审核模块没加载' }
+        });
+        comments.registerRoutes(app);
+    }
+} catch (e) { console.warn('[Comments] 模块加载失败,评论与用户弹幕已禁用:', e.message); comments = null; }
+
+// 🗂️ 片名索引(见 lib/title-index):资源站关了关键词搜索(?wd= 回「暂不支持搜索」)但列表 / 详情还开着 →
+//    后台把它的片名表爬进本地 SQLite(title-index.db,纯缓存,丢了会自己重爬),搜索时本地查出 vod_id 再 ?ac=detail&ids= 取详情。
+//    每天自动探测哪些站关了搜索;db.json 里给站点写 "search": false / true 可强制走 / 不走索引。站长后台「片库」页看进度、手动操作。
+//    TITLE_INDEX_DISABLE=1 关闭;TITLE_INDEX_DB 改库文件位置(Docker 想保留就挂载它)。
+const TITLE_INDEX_ENABLED = !envFlag('TITLE_INDEX_DISABLE');
+const TITLE_INDEX_DB_FILE = process.env.TITLE_INDEX_DB ? path.resolve(process.env.TITLE_INDEX_DB) : path.join(__dirname, 'title-index.db');
+let titleIndex = null;
+if (!process.env.VERCEL) {
+    try {
+        titleIndex = require('./lib/title-index').createTitleIndex({
+            dbFile: TITLE_INDEX_DB_FILE,
+            sites: () => allSites().filter(s => s && s.active !== false && !(kazumi && kazumi.isKzSite(s))),
+            prepare: async () => !(REMOTE_DB_URL && !remoteDbCache && !(await loadRemoteDb())),
+            // 只直连、不走 CORS 代理:全量要翻几万页,不能烧 Worker 额度;拿原文,模块自己判断是不是「暂不支持搜索」
+            httpGet: async (url, timeout) => (await axios.get(url, { timeout, responseType: 'text', transformResponse: [(x) => x], maxContentLength: 4 * 1024 * 1024 })).data,
+            enabled: () => TITLE_INDEX_ENABLED,
+            log: (...a) => console.log('[TitleIndex]', ...a)
+        });
+        titleIndex.start();   // 启动 90s 后第一轮,之后每分钟
+    } catch (e) { console.warn('[TitleIndex] 模块加载失败,关了搜索的站继续搜不到:', e.message); titleIndex = null; }
+}
+// 🔤 搜索纠错(见 lib/title-fix):打错字(同音字 / 繁体 / 数字写法 / 多字少字 / 拼音 / 后面带杂词)时,拿片库(上面的 title-index.db)
+//    找最像的那部,插在原词后面一起搜,并告诉前端(SSE event: fix → 「已按「X」搜索 · 只搜原词」)。
+//    只在用户自己发起的搜索(?fix=1)里做;在后台线程里算,等不到 0.4 秒就照常搜。TITLE_FIX_DISABLE=1 关闭
+const TITLE_FIX_ENABLED = !envFlag('TITLE_FIX_DISABLE');
+let titleFix = null;
+if (!process.env.VERCEL && titleIndex) {
+    try {
+        titleFix = require('./lib/title-fix').createTitleFix({
+            dbFile: TITLE_INDEX_DB_FILE,
+            enabled: () => TITLE_FIX_ENABLED && TITLE_INDEX_ENABLED,
+            log: (...a) => console.log('[TitleFix]', ...a)
+        });
+        titleFix.start();   // 启动 30 秒后建表,之后每 6 小时重读片库
+    } catch (e) { console.warn('[TitleFix] 模块加载失败,搜索不纠错:', e.message); titleFix = null; }
+}
+// 📅 全站追剧周表(见 lib/update-calendar):每 30 分钟拉几个大资源站「最近 N 小时更新」(?ac=detail&h=),按资源站的更新日期归天、
+//    按片名去重,分 电视剧/动漫/综艺/电影/纪录片/短剧 存进 cache.db;首页「追剧日历」读 /api/calendar。
+//    今天以后的日子(资源站还没有)用 TMDB 排期 + 按前两周规律预计补上,标「待播」。
+//    需 CACHE_TYPE=sqlite。CALENDAR_SITES=站点key,逗号分隔 指定更新源(默认从 速播/红牛/非凡/最大/极速 里挑现有的前 3 个);CALENDAR_DISABLE=1 关。
+const CALENDAR_ENABLED = !envFlag('CALENDAR_DISABLE');
+const CALENDAR_PREFER = ['subocaiji', 'hongniuzy', 'ffzy', 'zuid', 'jisu'];
+function calendarSites() {
+    const all = allSites().filter(s => s && s.active !== false && !(kazumi && kazumi.isKzSite(s)) && /^https?:\/\//i.test(String(s.api || '')));
+    const want = String(process.env.CALENDAR_SITES || '').split(',').map(s => s.trim()).filter(Boolean);
+    if (want.length) return want.map(k => all.find(s => s.key === k)).filter(Boolean);
+    const pref = CALENDAR_PREFER.map(k => all.find(s => s.key === k)).filter(Boolean);
+    return (pref.length ? pref : all).slice(0, 3);
+}
+let updateCalendar = null;
+if (!process.env.VERCEL && CALENDAR_ENABLED) {
+    try {
+        updateCalendar = require('./lib/update-calendar').createCalendar({
+            db: () => REQ_DB_OK() ? cacheManager.db : null,
+            sites: calendarSites,
+            httpGet: async (url, timeout) => (await axios.get(url, { timeout, responseType: 'text', transformResponse: [(x) => x], maxContentLength: 8 * 1024 * 1024 })).data,
+            // 今天以后的日子:TMDB 排期(每 6 小时一轮,没配 TMDB_API_KEY 就只有「按规律预计」)
+            tmdbGet: process.env.TMDB_API_KEY ? tmdbGetServer : null,
+            log: (...a) => console.log('[Calendar]', ...a),
+            opts: { tmdbImg: process.env['TMDB_PROXY_URL'] ? process.env['TMDB_PROXY_URL'].replace(/\/$/, '') + '/t/p' : 'https://image.tmdb.org/t/p' }
+        });
+        updateCalendar.start();   // 启动 2 分钟后第一轮(第一次补 3 天),之后每 30 分钟
+    } catch (e) { console.warn('[Calendar] 模块加载失败,追剧周表已禁用:', e.message); updateCalendar = null; }
+}
+app.get('/api/calendar', (req, res) => {
+    // tz = 浏览器时区(IANA 名)+ tzo = 浏览器此刻的 UTC 偏移(分钟):「今天」和每条落在哪天都按看的人当地时间算;不传 = 北京时间
+    const w = updateCalendar && updateCalendar.week(String(req.query.day || ''), req.query.limit, String(req.query.tz || ''), req.query.tzo);
+    if (!w) return res.json({ enabled: false });
+    res.set('Cache-Control', 'public, max-age=60');
+    res.json(Object.assign({ enabled: true }, w));
+});
+app.get('/api/calendar/list', (req, res) => {
+    const r = updateCalendar && updateCalendar.list(String(req.query.day || ''), String(req.query.cat || ''), req.query.offset, req.query.limit, String(req.query.tz || ''), req.query.tzo);
+    if (!r) return res.json({ enabled: false, items: [], total: 0 });
+    res.set('Cache-Control', 'public, max-age=60');
+    res.json(Object.assign({ enabled: true }, r));
+});
+
+// ========== ☁️ Cloudflare Workers AI(语音搜索 / AI 找片 / 以后评论审核共用,见 lib/cf-ai) ==========
+//    CF_AI_ACCOUNT_ID + CF_AI_TOKEN 都配了才开;CF_AI_DAILY_LIMIT 每天最多调用几次(默认 3000,防刷);VOICE_DISABLE=1 只关语音
+//    用哪个模型由站长后台「AI 模型」页管(见 lib/ai-models):每天同步 Cloudflare 模型目录、手动排顺序、快速测评;下架的自动跳过
+let aiModels = null;
+const cfAi = require('./lib/cf-ai').createCfAi({
+    accountId: process.env.CF_AI_ACCOUNT_ID, token: process.env.CF_AI_TOKEN,
+    opts: Object.assign({ asrModel: () => (aiModels ? aiModels.asrModel() : '') },
+        Number(process.env.CF_AI_DAILY_LIMIT) > 0 ? { dailyLimit: Number(process.env.CF_AI_DAILY_LIMIT) } : {}),
+});
+if (cfAi.enabled()) {
+    try {
+        const tmdbImg = process.env['TMDB_PROXY_URL'] ? process.env['TMDB_PROXY_URL'].replace(/\/$/, '') + '/t/p/w780' : 'https://image.tmdb.org/t/p/w780';
+        aiModels = require('./lib/ai-models').createAiModels({
+            db: () => REQ_DB_OK() ? cacheManager.db : null,
+            ai: cfAi, accountId: process.env.CF_AI_ACCOUNT_ID, token: process.env.CF_AI_TOKEN,
+            imageBase: tmdbImg,
+            log: (...a) => console.log('[AiModels]', ...a),
+            opts: { envTextModel: /^@cf\/[\w.-]+\/[\w.-]+$/.test(process.env.CF_AI_FIND_MODEL || '') ? process.env.CF_AI_FIND_MODEL : '' },
+        });
+        aiModels.start();   // 启动 60s 后同步一次模型目录,之后每 24 小时(读库推到下一轮事件循环,避开 REQ_DB_OK 的 TDZ)
+    } catch (e) { console.warn('[AiModels] 模块加载失败,AI 找片 / 语音用内置默认模型:', e.message); aiModels = null; }
+}
+// 💬 评论 / 弹幕 AI 审核(钩子见上面「评论 + 用户弹幕」一节):配了 Workers AI 默认开,COMMENT_AI_REVIEW=0 关。
+//    出错 / 超时(4 秒)/ 额度用完 / 每分钟超过 120 条一律放行;同样的话 10 分钟内只问一次;≤ 3 个字的不问。
+//    每天最多审 COMMENT_AI_DAILY_LIMIT 条(默认 CF_AI_DAILY_LIMIT 的一半),给 AI 找片 / 语音留额度
+const COMMENT_AI_REVIEW = String(process.env.COMMENT_AI_REVIEW ?? '').trim() === '' || envFlag('COMMENT_AI_REVIEW');
+if (comments && cfAi.enabled() && COMMENT_AI_REVIEW) {
+    try {
+        commentReviewer = require('./lib/comments').createAiReviewer({
+            ai: cfAi,
+            model: () => (aiModels ? aiModels.reviewCall() : null),   // 后台改了下一条就用新的;没 aiModels → 内置 gemma-4
+            enabled: () => cfAi.enabled(),
+            log: (...a) => console.warn('[CommentAI]', ...a),
+            opts: { dailyMax: Number(process.env.COMMENT_AI_DAILY_LIMIT) > 0 ? Math.floor(Number(process.env.COMMENT_AI_DAILY_LIMIT)) : Math.max(1, Math.floor(cfAi.usage().limit / 2)) },
+        });
+    } catch (e) { console.warn('[CommentAI] 模块加载失败,评论只过屏蔽词:', e.message); commentReviewer = null; }
+}
+const VOICE_ENABLED = cfAi.enabled() && !envFlag('VOICE_DISABLE');
+// 需要登录的站只给登录了的人用(按 /api/auth/check 同一条规则:配了 ACCESS_PASSWORD 才要登录)
+function aiCaller(req) {
+    const token = typeof (req.body && req.body.token) === 'string' ? req.body.token : '';
+    if (ACCESS_PASSWORDS.length && !Object.prototype.hasOwnProperty.call(PASSWORD_HASH_MAP, token)) return { status: 401, error: '请先登录' };
+    if (token && isBanned(token)) return { status: 403, error: 'banned' };
+    return null;
+}
+// 🎙️ 语音搜索:前端录音转成 16k 单声道 WAV(base64)→ Whisper 转文字。一次最多 ~45 秒
+const voiceLimiter = rateLimit({ windowMs: 60 * 1000, max: 12, keyGenerator: ipKey, message: { error: '说得太频繁了,歇一会儿再试' } });
+app.post('/api/voice/transcribe', voiceLimiter, async (req, res) => {
+    if (!VOICE_ENABLED) return res.status(404).json({ error: 'disabled' });
+    const bad = aiCaller(req);
+    if (bad) return res.status(bad.status).json({ error: bad.error });
+    const audio = req.body && req.body.audio;
+    // base64 的 WAV 以 "UklGR"(RIFF)开头
+    if (typeof audio !== 'string' || audio.length < 2000 || audio.length > 1600000 || audio.slice(0, 5) !== 'UklGR' || !/^[A-Za-z0-9+/]+=*$/.test(audio.slice(-64))) {
+        return res.status(400).json({ error: '录音格式不对' });
+    }
+    try {
+        const text = await cfAi.transcribe(audio);
+        res.json({ text: text.slice(0, 200) });
+    } catch (e) {
+        console.warn('[Voice] 转文字失败:', e.message);
+        res.status(e.code === 'quota' ? 429 : 502).json({ error: e.code === 'quota' ? '今天的语音识别次数用完了' : '识别服务暂时不可用' });
+    }
+});
+
+// ✨ AI 找片:描述剧情 / 演员 / 台词 / 画面,或上传截图 → Workers AI 给候选 → TMDB 核实(编造的片名筛掉)→ 前端点了照常搜线路。
+//    AI_FIND_DISABLE=1 关;CF_AI_FIND_MODEL 换默认文字主模型(默认 glm-5.3;截图用 deepseek-v4.1-flash;主模型不可用时按顺序换备用)。
+//    站长后台选了模型就按后台的(每次请求现取,改了不用重启)
+const AI_FIND_ENABLED = cfAi.enabled() && !envFlag('AI_FIND_DISABLE');
+async function tmdbGetServer(p, params) {
+    const key = process.env.TMDB_API_KEY;
+    if (!key) return null;
+    const proxy = process.env['TMDB_PROXY_URL'];
+    const base = proxy ? `${proxy.replace(/\/$/, '')}/api/3` : 'https://api.themoviedb.org/3';
+    const r = await axios.get(base + p, { params: Object.assign({ api_key: key }, params), timeout: 6000 });
+    return r.data;
+}
+const aiFind = AI_FIND_ENABLED ? require('./lib/ai-find').createAiFind({
+    ai: cfAi,
+    tmdbGet: process.env.TMDB_API_KEY ? tmdbGetServer : null,
+    log: (...a) => console.log('[AiFind]', ...a),
+    opts: aiModels ? { textModels: () => aiModels.textModels(), imageModels: () => aiModels.imageModels() }
+        : /^@cf\/[\w.-]+\/[\w.-]+$/.test(process.env.CF_AI_FIND_MODEL || '')
+            ? { textModels: [{ id: process.env.CF_AI_FIND_MODEL, extra: {} }, { id: '@cf/deepseek-ai/deepseek-v4.1-flash-1017', extra: { reasoning_effort: 'none' } }] } : {},
+}) : null;
+const aiFindLimiter = rateLimit({ windowMs: 60 * 1000, max: 10, keyGenerator: ipKey, message: { error: '问得太频繁了,歇一会儿再试' } });
+const AI_IMG_RE = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]{16}/;
+app.post('/api/ai/find', aiFindLimiter, async (req, res) => {
+    if (!aiFind) return res.status(404).json({ error: 'disabled' });
+    const bad = aiCaller(req);
+    if (bad) return res.status(bad.status).json({ error: bad.error });
+    const q = typeof req.body.q === 'string' ? req.body.q.trim().slice(0, 300) : '';
+    const image = req.body.image == null || req.body.image === '' ? '' : req.body.image;
+    if (image && (typeof image !== 'string' || image.length > 2000000 || !AI_IMG_RE.test(image) || !/^[A-Za-z0-9+/]*={0,2}$/.test(image.slice(-64)))) {
+        return res.status(400).json({ error: '图片格式不对(支持 jpg / png / webp,最大约 1.5MB)' });
+    }
+    if (!q && !image) return res.status(400).json({ error: '说说想找什么,或者传一张截图' });
+    try {
+        res.json(await aiFind.find({ q, image }));
+    } catch (e) {
+        console.warn('[AiFind] 失败:', e.message);
+        res.status(e.code === 'quota' ? 429 : 502).json({ error: e.code === 'quota' ? '今天的 AI 次数用完了,明天再来' : e.code === 'timeout' ? 'AI 想太久了,再试一次' : 'AI 暂时不可用,稍后再试' });
+    }
+});
+
+// 🤖 站长后台「AI 模型」页(见 lib/ai-models):模型目录 + 测评评级 + 手动选模型 + 快速测评。都要 ADMIN_TOKEN
+const aiAdminState = (st) => Object.assign({ enabled: cfAi.enabled(), usage: cfAi.usage() },
+    st || (aiModels ? aiModels.state() : { catalogAt: 0, catalogErr: cfAi.enabled() ? 'AI 模型管理模块没加载' : '没配 CF_AI_ACCOUNT_ID / CF_AI_TOKEN', models: [] }));
+function aiAdminGuard(req, res) {
+    res.set('Cache-Control', 'no-store');
+    if (!adminAuthed(req)) { res.status(403).json({ error: 'Forbidden' }); return false; }
+    if (!aiModels) { res.status(400).json({ error: cfAi.enabled() ? 'AI 模型管理模块没加载' : '没配 Workers AI(CF_AI_ACCOUNT_ID / CF_AI_TOKEN)' }); return false; }
+    return true;
+}
+app.get('/api/admin/ai', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!adminAuthed(req)) return res.status(403).json({ error: 'Forbidden' });
+    res.json(aiAdminState());
+});
+app.post('/api/admin/ai/refresh', async (req, res) => {
+    if (!aiAdminGuard(req, res)) return;
+    try { await aiModels.refresh(); res.json(aiAdminState()); }
+    catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/api/admin/ai/settings', (req, res) => {
+    if (!aiAdminGuard(req, res)) return;
+    try { res.json(aiAdminState(aiModels.saveSettings(req.body || {}))); }
+    catch (e) { res.status(e.status || 500).json({ error: e.message }); }
+});
+app.post('/api/admin/ai/bench', (req, res) => {
+    if (!aiAdminGuard(req, res)) return;
+    try { res.json(aiAdminState(aiModels.queueBench((req.body || {}).names))); }
+    catch (e) { res.status(e.status || 500).json({ error: e.message }); }
+});
+
+// 📱 短剧竖屏刷(见 lib/shorts-feed):每 30 分钟从各站的短剧分类拉最新的,只收一集一集的(「全集」单文件不收)、每部留一条 m3u8 选集,
+//    按片名去重存进 cache.db(没 sqlite 放内存)。首页「短剧」整屏刷读 /api/shorts/feed?offset=&limit=,播放照常走前端的去广告代理 + 线路分级。
+//    SHORTS_SITES=站点key,逗号分隔 只用这些站;SHORTS_DISABLE=1 关。
+//    只收短剧的站(不进全站搜索 / 线路):放在 shorts-sites.json(与 db.json 同形状 {sites:[{key,name,api}]},gitignore,
+//    SHORTS_SITES_FILE 可指定路径);key 撞到 db.json 里已有的站就不要。一分钟看一次文件有没有改。
+const SHORTS_ENABLED = !envFlag('SHORTS_DISABLE');
+const SHORTS_SITES_FILE = process.env.SHORTS_SITES_FILE || path.join(__dirname, 'shorts-sites.json');
+let _shortsExtra = { at: 0, mtime: 0, sites: [] };
+function shortsExtraSites() {
+    const t = Date.now();
+    if (t - _shortsExtra.at < 60e3) return _shortsExtra.sites;
+    _shortsExtra.at = t;
+    try {
+        const st = fs.statSync(SHORTS_SITES_FILE);
+        if (st.mtimeMs !== _shortsExtra.mtime) {
+            const j = JSON.parse(fs.readFileSync(SHORTS_SITES_FILE, 'utf8').replace(/^﻿/, ''));
+            const main = new Set(allSites().map(s => s && s.key));
+            _shortsExtra.sites = ((j && j.sites) || []).filter(s => s && s.key && s.api && s.active !== false && !main.has(s.key) && /^https?:\/\//i.test(String(s.api)))
+                .map(s => ({ key: String(s.key), name: String(s.name || s.key), api: String(s.api), shortsOnly: true }));
+            _shortsExtra.mtime = st.mtimeMs;
+            console.log(`[Shorts] 只收短剧的站 ${_shortsExtra.sites.length} 个(${SHORTS_SITES_FILE})`);
+        }
+    } catch (e) { if (_shortsExtra.mtime) console.warn('[Shorts] shorts-sites.json 读不了:', e.message); _shortsExtra = { at: t, mtime: 0, sites: [] }; }
+    return _shortsExtra.sites;
+}
+const shortsAllSites = () => allSites().filter(s => s && s.active !== false && !(kazumi && kazumi.isKzSite(s))).concat(shortsExtraSites());
+// 片库里的线路 → 补上站名和广告分级档案;站被删了的线路不要
+function shortsMapItem(it, byKey) {
+    return Object.assign({}, it, {
+        srcs: (it.srcs || []).filter(x => byKey.has(x.site_key)).map(x => { const s = byKey.get(x.site_key); return Object.assign({}, x, { site_name: s.name, site_profile: profOf(s) }); })
+    });
+}
+let shortsFeed = null;
+if (!process.env.VERCEL && SHORTS_ENABLED) {
+    try {
+        shortsFeed = require('./lib/shorts-feed').createShortsFeed({
+            db: () => REQ_DB_OK() ? cacheManager.db : null,
+            sites: shortsAllSites,
+            only: process.env.SHORTS_SITES || '',
+            tierOf: (() => {   // 同一部的线路按广告分级排(无广告在前);一批里要问几百次,站表 60s 一取
+                let at = 0, m = new Map();
+                return (key) => {
+                    if (Date.now() - at > 60e3) { at = Date.now(); m = new Map(shortsAllSites().map(s => [s.key, (profOf(s) || {}).tier || 'unknown'])); }
+                    return m.get(key) || 'unknown';
+                };
+            })(),
+            httpGet: async (url, timeout) => (await axios.get(url, { timeout, responseType: 'text', transformResponse: [(x) => x], maxContentLength: 8 * 1024 * 1024 })).data,
+            log: (...a) => console.log('[Shorts]', ...a)
+        });
+        shortsFeed.start();   // 启动 75s 后第一轮,之后每 30 分钟;片库空着时有人来刷会提前开一轮
+    } catch (e) { console.warn('[Shorts] 模块加载失败,短剧竖屏刷已禁用:', e.message); shortsFeed = null; }
+}
+// 📱 竖屏刷短剧要登录(配了访问密码时):没登录的 feed / 带线路的 list(full=1)/ item 回 needLogin。「短剧」分类页的卡片照常给
+function shortsNeedLogin(req, res) {
+    if (memberOrOpen(reqToken(req))) return false;
+    res.set('Cache-Control', 'no-store');
+    res.status(401).json({ enabled: true, needLogin: true, items: [], total: 0, error: '登录后刷短剧' });
+    return true;
+}
+app.get('/api/shorts/feed', (req, res) => {
+    if (!shortsFeed) return res.json({ enabled: false, items: [], total: 0 });
+    if (shortsNeedLogin(req, res)) return;
+    shortsFeed.kick();   // 片库还空着(刚启动)才会真的开一轮
+    const r = shortsFeed.feed(req.query.offset, req.query.limit);
+    const byKey = new Map(shortsAllSites().map(s => [s.key, s]));
+    const items = r.items.map(it => shortsMapItem(it, byKey)).filter(it => it.srcs.length);
+    res.set('Cache-Control', r.total ? 'private, max-age=60' : 'no-store');   // 要登录了:不让 CDN 存
+    res.json(Object.assign({ enabled: true }, r, { items }));
+});
+// 🎞️「短剧」分类页:?cat=<题材>&sort=new|hot&q=<片名>&only=eps&offset=&limit=(卡片不带选集串;full=1 带,竖屏刷接着往下刷用)
+app.get('/api/shorts/list', (req, res) => {
+    if (!shortsFeed) return res.json({ enabled: false, items: [], total: 0 });
+    shortsFeed.kick();
+    const full = req.query.full === '1';
+    if (full && shortsNeedLogin(req, res)) return;
+    const r = shortsFeed.list({ cat: req.query.cat, sort: req.query.sort, q: req.query.q, only: req.query.only, offset: req.query.offset, limit: req.query.limit, full });
+    let items = r.items;
+    if (full) { const byKey = new Map(shortsAllSites().map(s => [s.key, s])); items = items.map(it => shortsMapItem(it, byKey)).filter(it => it.srcs.length); }
+    res.set('Cache-Control', r.total ? (full ? 'private' : 'public') + ', max-age=60' : 'no-store');
+    res.json(Object.assign({ enabled: true }, r, { items }));
+});
+app.get('/api/shorts/item', (req, res) => {
+    if (!shortsFeed) return res.status(404).json({ error: '短剧没开' });
+    if (shortsNeedLogin(req, res)) return;
+    const it = shortsFeed.item(req.query.id);
+    const out = it && shortsMapItem(it, new Map(shortsAllSites().map(s => [s.key, s])));
+    if (!out || !out.srcs.length) return res.status(404).json({ error: '没有这部' });
+    res.set('Cache-Control', 'private, max-age=60');
+    res.json(out);
+});
+app.get('/api/shorts/cats', (req, res) => {
+    if (!shortsFeed) return res.json({ enabled: false, total: 0, tags: [] });
+    res.set('Cache-Control', 'public, max-age=120');
+    res.json(Object.assign({ enabled: true }, shortsFeed.cats()));
+});
+
+// 搜索一个站:正常站照旧 ?ac=detail&wd=;走索引的站 → 本地查 vod_id → ?ac=detail&ids=(一次最多 20 个)。返回形状同 fetchWithProxyFallback
+// 别名 / 演员 / 导演 / 拼音:跟着条目进搜索缓存,只在服务器上判断相关度用,发出去前去掉(relevance.strip)
+function relX(item) { const x = relevance ? relevance.extra(item) : {}; return Object.keys(x).length ? { _x: x } : {}; }
+async function siteSearchFetch(site, kw) {
+    if (titleIndex && titleIndex.useFor(site)) {
+        let ids = [];
+        try { ids = await titleIndex.lookup(site.key, kw, 20); } catch (e) { console.error(`[TitleIndex] ${site.key} 查询失败:`, e.message); }
+        if (!ids.length) return { data: { list: [] }, usedProxy: false };
+        return fetchWithProxyFallback(`${site.api}?ac=detail&ids=${ids.map(encodeURIComponent).join(',')}`, { timeout: 8000 }, site.key);
+    }
+    return fetchWithProxyFallback(`${site.api}?ac=detail&wd=${encodeURIComponent(kw)}`, { timeout: 8000 }, site.key);
+}
+
+let scoresLib = null;
+if (!envFlag('SCORES_DISABLE')) { try { scoresLib = require('./lib/scores'); } catch (e) { console.warn('[Scores] 模块加载失败,没有豆瓣评分:', e.message); } }
 // 对分享预览 API 应用更严格的限流
 app.use('/api/preview', previewLimiter);
 
@@ -1108,8 +1625,6 @@ function getSiteUrl(req) {
     return 'https://ednovas.video';
 }
 
-// 缓存读取的 index.html 原始内容（避免每次请求都读磁盘）
-let indexHtmlTemplate = null;
 let robotsTxtTemplate = null;
 
 const DEFAULT_SITE_URL = 'https://ednovas.video';
@@ -1176,6 +1691,65 @@ async function renderSharePage(req, res, rawName) {
     res.type('html').send(html);
 }
 
+// 📄 首页模板:index.html 原文记在内存里;每次请求 stat 一下,修改时间 / 大小变了就重读(改了 index.html 不用重启)。
+//    📦 瘦身:读到新原文后,后台(异步)把打了 data-dg-ext 标记的大段 CSS / JS 抽成 /assets/<名字>.<指纹>.css|js(lib/spa-assets,
+//    去空白 + 预压 br / gzip,全在内存里),做好了才换掉 _spaCache.tpl(页面从 ~2.3MB 降到 ~250KB);没做好之前照发整段内联的新页面。
+//    外部文件一年 immutable;上一版的文件多留一份(改版那一刻已经拿到旧页面的浏览器还取得到),别的指纹一律 404 + no-store。
+//    含默认站点地址的块不抽(首页按访问地址把它换成当前站点,抽出去就换不到了)
+let spaAssets = null;
+try { spaAssets = require('./lib/spa-assets'); } catch (e) { spaAssets = null; console.warn('[SPA] lib/spa-assets 没加载上,首页照旧整段内联:', e.message); }
+const SPA_FILE = path.join(__dirname, 'public/index.html');
+// raw = index.html 原文;tpl = 拿来发的模板(抽好以后是换成外部文件的那份);gen 每读到一份新原文加一;
+// ext = 正在抽的那次(Promise);again = 抽的时候文件又变了,抽完再来一次;assets / oldAssets = 这一版 / 上一版的外部文件(文件名 → 内容)
+const _spaCache = { mtime: -1, size: -1, tpl: null, raw: null, gen: 0, ext: null, again: false, assets: new Map(), oldAssets: new Map() };
+// stat 一下 index.html,变了就重读(先用整段内联的新原文),再在后台抽外部文件
+function _spaLoad() {
+    const st = fs.statSync(SPA_FILE);
+    if (_spaCache.tpl === null || st.mtimeMs !== _spaCache.mtime || st.size !== _spaCache.size) {
+        const buf = fs.readFileSync(SPA_FILE);
+        _spaCache.tpl = _spaCache.raw = buf.toString('utf-8');
+        // 读的时候文件正在被覆盖(部署中)→ 长度对不上:这次照用,下次请求再读(读全了才抽)
+        _spaCache.mtime = buf.length === st.size ? st.mtimeMs : -1;
+        _spaCache.size = st.size;
+        _spaCache.gen++;
+        if (_spaCache.mtime !== -1) _spaExtract();
+    }
+    return _spaCache.tpl;
+}
+// 后台抽外部文件(同一时间只抽一份;抽的时候文件又变了 → 这份作废,抽完按最新的原文再抽一次)
+function _spaExtract() {
+    if (!spaAssets) return;
+    if (_spaCache.ext) { _spaCache.again = true; return; }
+    const gen = _spaCache.gen, t0 = Date.now();
+    _spaCache.ext = spaAssets.extract(_spaCache.raw, { avoid: [DEFAULT_SITE_URL] }).then((r) => {
+        if (gen !== _spaCache.gen || !r) return;   // 文件又变了 / 没有打标记的块:照旧整段内联
+        _spaCache.oldAssets = _spaCache.assets;
+        _spaCache.assets = new Map(r.assets.map((a) => [a.file, a]));
+        _spaCache.tpl = r.tpl;
+        _spaCache.raw = null;   // 原文 2MB 多,用不着了(文件再变会重读)
+        const sum = (k) => r.assets.reduce((n, a) => n + a[k].length, 0);
+        console.log(`[SPA] 首页外部文件 ${r.assets.length} 个(${spaAssets.hasMinifier() ? '已去空白' : '没装 esbuild,未压缩'}):${Math.round(sum('buf') / 1024)}KB,br ${Math.round(sum('br') / 1024)}KB,页面 ${Math.round(Buffer.byteLength(r.tpl) / 1024)}KB,用时 ${Date.now() - t0}ms`);
+    }).catch((e) => {
+        console.warn('[SPA] 抽首页外部文件失败,照旧整段内联:', e && e.message);
+    }).finally(() => {
+        _spaCache.ext = null;
+        if (_spaCache.again) { _spaCache.again = false; _spaExtract(); }
+    });
+}
+// 外部文件:这一版 / 上一版里有就给
+function _spaAsset(file) {
+    return _spaCache.assets.get(file) || _spaCache.oldAssets.get(file) || null;
+}
+// 请求头 Accept-Encoding 里有没有 enc(q=0 算不要)
+function _spaAccepts(req, enc) {
+    return String(req.headers['accept-encoding'] || '').toLowerCase().split(',').some(part => {
+        const bits = part.split(';').map(x => x.trim());
+        if (bits[0] !== enc) return false;
+        const q = bits.find(x => x.startsWith('q='));
+        return !q || Number(q.slice(2)) > 0;
+    });
+}
+
 // ⚠️ 关键：动态注入站点 URL 到 index.html
 // 自动将 meta 标签中的 ednovas.video 替换为当前访问的网站地址
 app.get(['/', '/index.html'], async (req, res) => {
@@ -1188,35 +1762,110 @@ app.get(['/', '/index.html'], async (req, res) => {
         try { return await renderSharePage(req, res, req.query.play); }
         catch (e) { console.error('[SharePage] error:', e.message); /* 失败则继续返回 SPA */ }
     }
+    // 📺 老安卓内核(Chrome < 80,电视盒子自带的 WebView 多半是)读不懂网页版的脚本,直接去电视版,省下 2MB 的首页下载。
+    //    手机扫电视登录码打开的 ?tvlogin= 是手机那一侧,不跳;页面里的启动检测还会再判一次(Vercel 没有这个服务器跳转)
+    if (!req.query.tvlogin && req.query.tv !== '0') {
+        const ua = String(req.headers['user-agent'] || '');
+        const cv = /Android/i.test(ua) && /Chrome\/(\d+)/.exec(ua);
+        if (cv && +cv[1] < 80) {
+            const qi = req.originalUrl.indexOf('?');
+            return res.redirect(302, '/tv/' + (qi >= 0 ? req.originalUrl.slice(qi) : ''));
+        }
+    }
 
     res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.set('Pragma', 'no-cache');
     res.set('Expires', '0');
 
     try {
-        // 懒加载模板
-        if (!indexHtmlTemplate) {
-            indexHtmlTemplate = fs.readFileSync(path.join(__dirname, 'public/index.html'), 'utf-8');
-        }
+        // 模板(index.html 变了会自动重读;外部文件抽好以后是瘦身后的那份)
+        const tpl = _spaLoad();
 
         const siteUrl = getSiteUrl(req);
 
         // 如果当前就是默认地址，不需要替换
         if (siteUrl === DEFAULT_SITE_URL) {
-            res.type('html').send(indexHtmlTemplate);
+            res.type('html').send(tpl);
             return;
         }
 
         // 替换所有 hardcoded 的默认 URL
-        const html = indexHtmlTemplate.replace(
-            new RegExp(DEFAULT_SITE_URL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'),
-            siteUrl
-        );
+        const html = tpl.split(DEFAULT_SITE_URL).join(siteUrl);
         res.type('html').send(html);
     } catch (err) {
         console.error('[Dynamic HTML] Error:', err.message);
         // 回退到静态文件
         res.sendFile(path.join(__dirname, 'public/index.html'));
+    }
+});
+
+// 📦 首页抽出来的外部文件 /assets/<名字>.<指纹>.css|js(见上面 _spaExtract):从内存发,按 Accept-Encoding 发预压的 br / gzip。
+//    文件名里带内容指纹,内容永远不变 → 一年 immutable(Cloudflare 边缘和浏览器都存)。
+//    找不到(旧指纹 / 乱填)→ 404 + no-store:不然 Cloudflare 会把 404 存几分钟,那个节点上的人全都打不开首页。
+//    刚启动 / 刚改了 index.html 还在抽:等这一轮抽完再找一次(页面可能是重启前拿到的,指纹没变)
+app.get(/^\/assets\//, async (req, res) => {
+    const file = req.path.slice('/assets/'.length);
+    let a = null;
+    try {
+        _spaLoad();
+        a = _spaAsset(file);
+        if (!a && _spaCache.ext) { await _spaCache.ext.catch(() => { }); a = _spaAsset(file); }
+    } catch (e) { a = null; }
+    if (!a) {
+        res.set('Cache-Control', 'no-store');
+        return res.status(404).type('text/plain; charset=utf-8').send('Not Found');
+    }
+    res.set('Cache-Control', 'public, max-age=31536000, immutable');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.vary('Accept-Encoding');
+    res.type(a.type);
+    const enc = _spaAccepts(req, 'br') ? 'br' : _spaAccepts(req, 'gzip') ? 'gzip' : '';
+    res.set('ETag', `"${a.hash}${enc === 'br' ? '-br' : enc ? '-gz' : ''}"`);   // express 遇到 If-None-Match 对上会回 304
+    if (!enc) return res.send(a.buf);
+    res.set('Content-Encoding', enc);   // compression 看到已经有 Content-Encoding 就不再压
+    return res.send(enc === 'br' ? a.br : a.gz);
+});
+// 启动就先抽一次(不等第一个访客):抽完之前首页照发整段内联的
+setImmediate(() => { try { _spaLoad(); } catch (e) { } });
+
+// 📱 安卓 App 下载页 /app、直链 /app.apk、/api/app/latest + 站长后台「App」页(/api/admin/app),见 lib/app-download。
+//    下载链接在后台填(安装包或 R2 的 latest.json);后台没保存过时只有 ednovas.video / 设了 APP_DOWNLOAD_JSON 的站默认开 ——
+//    官方 App 打开的是 ednovas.video。安装包只在 GitHub Actions 里打包签名,网站服务器上不编译、不放签名密钥
+let appDownload = null;
+try {
+    // db / adminAuthed 定义在下面(构造时还在 TDZ),一律用闭包,请求进来时才取
+    appDownload = require('./lib/app-download').createAppDownload({
+        axios,
+        db: () => REQ_DB_OK() ? cacheManager.db : null,
+        adminAuthed: (req) => adminAuthed(req),
+        log: (...a) => console.log('[AppDownload]', ...a)
+    });
+    appDownload.registerRoutes(app);
+} catch (e) { console.warn('[AppDownload] 模块加载失败,下载页已禁用:', e.message); appDownload = null; }
+
+// 📺 电视版(public/tv,遥控器为主的独立页面;首页的启动检测把电视 / 盒子 / 老内核分流到这里)。
+//   页面本身不缓存;里面 ?v=__TVV__ 换成 public/tv 下文件(名字 + 大小 + 修改时间)的指纹 —— 改了脚本电视上立刻生效,
+//   不用等 1 小时的静态缓存过期,也不用重启(每次只 stat 十几个文件,指纹没变就用记住的页面)。
+let _tvPage = { key: '', html: '' };
+app.get(['/tv', '/tv/', '/tv/index.html'], (req, res) => {
+    if (req.path === '/tv') return res.redirect(302, '/tv/' + req.url.slice(3));
+    res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+    try {
+        const dir = path.join(__dirname, 'public/tv');
+        let key = '';
+        for (const f of fs.readdirSync(dir).sort()) {
+            if (!/\.(js|css|html)$/.test(f)) continue;
+            const st = fs.statSync(path.join(dir, f));
+            key += f + ':' + st.size + ':' + st.mtimeMs + ';';
+        }
+        if (key !== _tvPage.key) {
+            const v = crypto.createHash('md5').update(key).digest('hex').slice(0, 10);
+            _tvPage = { key, html: fs.readFileSync(path.join(dir, 'index.html'), 'utf8').replace(/__TVV__/g, v) };
+        }
+        res.type('html').send(_tvPage.html);
+    } catch (e) {
+        console.error('[TV page] error:', e.message);
+        res.sendFile(path.join(__dirname, 'public/tv/index.html'));
     }
 });
 
@@ -1476,7 +2125,7 @@ async function fetchLiveUpstream() {
         }
         return '';
     };
-    // LIVE_M3U_DISABLE=1 时只拉 LIVE_M3U_EXTRA，关掉所有内置上游(vbskycn/iptv-org/国际/内置CCTV5源)
+    // LIVE_M3U_DISABLE=1 时只拉 LIVE_M3U_EXTRA，关掉所有内置上游(vbskycn/iptv-org/国际)
     const [vbText, orgText, zhoText, ...extraTexts] = await Promise.all([
         LIVE_BUILTIN ? get([LIVE_M3U_URL, LIVE_M3U_FALLBACK].filter(Boolean)) : Promise.resolve(''),
         LIVE_BUILTIN ? get([LIVE_M3U_IPTVORG].filter(Boolean)) : Promise.resolve(''),
@@ -1494,11 +2143,9 @@ async function fetchLiveUpstream() {
     // 🔞 成人(站长用 LIVE_M3U_ADULT 注入)：归入"成人"分类，受前端 NSFW 过滤控制
     const adultTexts = await Promise.all(LIVE_M3U_ADULT.map(u => get([u])));
     const adultList = adultTexts.flatMap(t => parseM3U(t).map(c => ({ ...c, adult: true })));
-    // 内置免费 CCTV5/5+ 放在最前：与上游同名归并时其 https 线路被优先播(LIVE_M3U_DISABLE 时一并关掉)
-    const kafeiList = LIVE_BUILTIN ? LIVE_KAFEI_GEN : [];
-    const built = buildLiveChannels([kafeiList, ...extraLists, vbList, orgList, zhoList, ...langLists, adultList]);
+    const built = buildLiveChannels([...extraLists, vbList, orgList, zhoList, ...langLists, adultList]);
     const intlN = langLists.reduce((s, l) => s + l.length, 0);
-    console.log(`[直播] 上游拉取：中文 ${vbList.length + orgList.length}${zhoList.length ? '+zho' + zhoList.length : ''}${kafeiList.length ? '+kafei' + kafeiList.length : ''}${LIVE_M3U_EXTRA.length ? '+extra' + extraLists.reduce((s, l) => s + l.length, 0) : ''} + 国际 ${intlN}(${LIVE_LANGS.length}语) + 成人 ${adultList.length} → 合并 ${built.channels.length} 频道 / ${built.groups.length} 类 / ${built.langs.length} 语`);
+    console.log(`[直播] 上游拉取：中文 ${vbList.length + orgList.length}${zhoList.length ? '+zho' + zhoList.length : ''}${LIVE_M3U_EXTRA.length ? '+extra' + extraLists.reduce((s, l) => s + l.length, 0) : ''} + 国际 ${intlN}(${LIVE_LANGS.length}语) + 成人 ${adultList.length} → 合并 ${built.channels.length} 频道 / ${built.groups.length} 类 / ${built.langs.length} 语`);
     // 后台验证(不阻塞返回)：完成后原地标 ok + 重排，并刷新缓存时间戳让客户端 SWR 取到新版
     if (LIVE_VALIDATE && CORS_PROXY_URL) {
         validateLiveChannels(built.channels).then(() => {
@@ -1531,12 +2178,123 @@ async function getLiveChannels(force = false) {
 // 📺 直播频道列表(精选 + 6h 缓存)。前端再本地缓存。
 app.get('/api/live/channels', async (req, res) => {
     if (!LIVE_TV_ENABLED) return res.json({ enabled: false, channels: [], groups: [], langs: [] });
+    // 📺 直播只给登录的人(配了访问密码时)
+    if (!memberOrOpen(reqToken(req))) {
+        res.set('Cache-Control', 'no-store');
+        return res.json({ enabled: true, needLogin: true, channels: [], groups: [], langs: [] });
+    }
     try {
         const data = await getLiveChannels(false);
-        res.set('Cache-Control', 'public, max-age=1800');   // 客户端/CDN 缓存 30 分钟
+        res.set('Cache-Control', 'private, max-age=1800');   // 客户端缓存 30 分钟(要登录了,不让 CDN 存一份给所有人)
         res.json({ enabled: true, updatedAt: _liveCache.at, count: data.channels.length, channels: data.channels, groups: data.groups, langs: data.langs });
     } catch (e) {
         res.json({ enabled: true, channels: [], groups: [], langs: [], error: 'fetch_failed' });
+    }
+});
+
+// 📺 电视版搜索联想:/api/tv/suggest?q=庆余年 或 qyn(拼音首字母也认)→ { list: [{ title, year, kind }] }(最多 12 条)
+//   先问爱奇艺的联想接口(认拼音首字母:qyn → 庆余年),它不通 / 没结果再退 360 搜索联想(只有词,去掉「电视剧全集免费观看」这类尾巴)。
+//   只是片名联想,不要登录;每个词缓存 10 分钟(最多 500 个);每 IP 每分钟 60 次。scripts/tv-api-test.mjs 抽 <tv-suggest-core> 这段离线测
+// <tv-suggest-core>
+const TV_SUG_KINDS = /^(电视剧|电影|综艺|动漫|动画|纪录片|短剧|漫剧|少儿)$/;
+// 360 联想里不是片名的词(演员表 / 小说 / 什么时候上映……);只用在 360 上:爱奇艺回的是片名(演员请就位 / 延禧攻略 都是真片名)
+const TV_SUG_JUNK = /演员表|小说|什么时候|上映时间|阅读|下载|主题曲|插曲|歌曲|百科|原著|txt|剧情介绍|分集剧情|结局是|拍摄地|豆瓣|评分|壁纸|头像|图片|手游/i;
+// 片名后面的 SEO 尾巴,一层层剥(「庆余年第二季40集免费观看」→「庆余年第二季」)
+const TV_SUG_TAIL = /(免费观看完整版|在线观看完整版|在线观看免费|免费在线观看|免费观看|在线观看|在线播放|免费播放|完整版|免费版|全集免费|全集|免费|高清|在线|观看|播放|电视连续剧|连续剧|电视剧|电影版|动漫版|动画片|综艺|大结局|未删减版?|国语版|粤语版|中字|第?\d+集全?)$/;
+function tvSugClean(s) {
+    let t = String(s || '').replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
+    for (let i = 0; i < 8; i++) {
+        const n = t.replace(TV_SUG_TAIL, '').trim();
+        if (n === t || !n) break;
+        t = n;
+    }
+    return t.slice(0, 40);
+}
+// 爱奇艺:data[].name / year / cname;aid 为 0 的是"联想词"不是片子,年份是假的(当年或 2010)
+function tvSugFromIqiyi(d) {
+    const arr = d && Array.isArray(d.data) ? d.data : [];
+    const out = [];
+    for (const x of arr) {
+        if (!x || !x.name) continue;
+        const title = tvSugClean(x.name);
+        if (!title) continue;
+        const real = Number(x.aid) > 0;
+        const tags = (x.presentation_element && Array.isArray(x.presentation_element.tags)) ? x.presentation_element.tags.map(t => t && t.name).filter(Boolean) : [];
+        const kind = [x.cname].concat(tags).find(k => TV_SUG_KINDS.test(String(k || ''))) || '';
+        const y = Number(x.year);
+        out.push({ title, year: real && y > 1900 && y < 2100 ? String(y) : '', kind: String(kind) });
+    }
+    return out;
+}
+// 360:result[].word,只有词
+function tvSugFrom360(d) {
+    const arr = d && Array.isArray(d.result) ? d.result : [];
+    const out = [];
+    for (const x of arr) {
+        const w = x && (x.word || x.w);
+        if (!w || TV_SUG_JUNK.test(String(w))) continue;
+        const title = tvSugClean(w);
+        if (title && !TV_SUG_JUNK.test(title)) out.push({ title, year: '', kind: '' });
+    }
+    return out;
+}
+// 去重(忽略空格 / 大小写;后来的同名条目把缺的年份 / 类型补上),最多 12 条
+function tvSugMerge(lists, max) {
+    const out = [], by = new Map();
+    for (const list of lists) for (const it of (list || [])) {
+        const k = String(it.title || '').replace(/\s+/g, '').toLowerCase();
+        if (!k) continue;
+        const ex = by.get(k);
+        if (ex) { if (!ex.year && it.year) ex.year = it.year; if (!ex.kind && it.kind) ex.kind = it.kind; continue; }
+        if (out.length >= (max || 12)) continue;
+        const o = { title: it.title, year: it.year || '', kind: it.kind || '' };
+        by.set(k, o); out.push(o);
+    }
+    return out;
+}
+// 输入只认 字母 / 数字 / 汉字(空格和常见标点先去掉),最多 20 个字
+function tvSugQuery(q) {
+    const s = String(typeof q === 'string' ? q : '').replace(/[\s·・:：,，.。!！?？'"“”‘’\-—_]+/g, '');
+    return (s && s.length <= 20 && /^[A-Za-z0-9㐀-䶿一-鿿豈-﫿]+$/.test(s)) ? s : '';
+}
+// </tv-suggest-core>
+const _tvSugCache = new Map(), _tvSugInflight = new Map();
+const TV_SUG_TTL = 10 * 60 * 1000, TV_SUG_MAX = 500;
+const tvSuggestLimiter = rateLimit({ windowMs: 60 * 1000, max: 60, keyGenerator: ipKey, message: { list: [], error: 'rate' } });
+const TV_SUG_UA = { 'User-Agent': 'Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36', 'Accept': 'application/json' };
+async function tvSugFetch(url) {
+    const r = await axios.get(url, { timeout: 4000, maxContentLength: 512 * 1024, headers: TV_SUG_UA, validateStatus: s => s >= 200 && s < 300 });
+    let d = r.data;
+    if (typeof d === 'string') { try { d = JSON.parse(d); } catch (e) { d = null; } }
+    return d;
+}
+async function tvSuggest(q) {
+    let iq = null, so = null;
+    try { iq = tvSugFromIqiyi(await tvSugFetch('https://suggest.video.iqiyi.com/?if=mobile&key=' + encodeURIComponent(q))); } catch (e) { }
+    if (!iq || !iq.length) {
+        try { so = tvSugFrom360(await tvSugFetch('https://sug.so.360.cn/suggest?word=' + encodeURIComponent(q) + '&encodein=utf-8&encodeout=utf-8&format=json')); } catch (e) { }
+    }
+    return { ok: !!(iq || so), list: tvSugMerge([iq, so], 12) };
+}
+app.get('/api/tv/suggest', tvSuggestLimiter, async (req, res) => {
+    const q = tvSugQuery(req.query.q);
+    if (!q) return res.json({ list: [] });
+    const key = q.toLowerCase();
+    const hit = _tvSugCache.get(key);
+    if (hit && Date.now() - hit.at < TV_SUG_TTL) { res.set('Cache-Control', 'public, max-age=600'); return res.json({ list: hit.list }); }
+    try {
+        let p = _tvSugInflight.get(key);
+        if (!p) { p = tvSuggest(q).finally(() => _tvSugInflight.delete(key)); _tvSugInflight.set(key, p); }
+        const r = await p;
+        if (r.ok) {
+            _tvSugCache.delete(key);
+            _tvSugCache.set(key, { at: Date.now(), list: r.list });
+            while (_tvSugCache.size > TV_SUG_MAX) _tvSugCache.delete(_tvSugCache.keys().next().value);
+            res.set('Cache-Control', 'public, max-age=600');
+        }
+        res.json({ list: r.list });
+    } catch (e) {
+        res.json({ list: [] });
     }
 });
 
@@ -1545,17 +2303,21 @@ if (LIVE_TV_ENABLED && !IS_VERCEL) { getLiveChannels(false).catch(() => {}); }
 
 app.get('/api/config', (req, res) => {
     // 检查请求中的 token 是否支持同步
-    const userToken = req.query.token || '';
-    const userInfo = PASSWORD_HASH_MAP[userToken];
+    const userToken = typeof req.query.token === 'string' ? req.query.token : '';
+    const userInfo = ownToken(userToken) ? PASSWORD_HASH_MAP[userToken] : null;
     const syncEnabled = userInfo ? userInfo.syncEnabled : false;
+    // 👑 去广告代理(CF worker)地址只给登录的人(配了访问密码时):以前发给任何来要配置的请求。没配密码的站照旧发给所有人
+    const member = memberOrOpen(userToken);
+    res.set('Cache-Control', 'private, no-store');   // 按令牌回的不一样:别让任何共享缓存记住
 
     res.json({
         tmdb_api_key: process.env.TMDB_API_KEY,
         tmdb_proxy_url: process.env['TMDB_PROXY_URL'],
         // CORS 代理 URL（用于中转无法直接访问的资源站 API）。cors_proxy_url=主代理(向后兼容);
         // cors_proxy_urls=全部代理(前端故障时轮换到备用 worker)
-        cors_proxy_url: CORS_PROXY_URL || null,
-        cors_proxy_urls: CORS_PROXY_URLS,
+        cors_proxy_url: member ? (CORS_PROXY_URL || null) : null,
+        cors_proxy_urls: member ? CORS_PROXY_URLS : [],
+        member,
         // Vercel 环境下禁用本地图片缓存，防止写入报错
         enable_local_image_cache: !IS_VERCEL,
         // 多用户同步功能
@@ -1565,6 +2327,9 @@ app.get('/api/config', (req, res) => {
         danmaku_enabled: !!process.env.DANMU_API_URL,
         // 📮 求片：必须配置 ADMIN_TOKEN(站长才能履行)才开启;否则前端整个隐藏入口、后端拒收
         requests_enabled: !!process.env.ADMIN_TOKEN,
+        // 📣 反馈中心(求片 / 播放问题 / 其他建议)跟着求片开关;没登录也能交(整站登录墙开着时不行,反正访客进不来)
+        feedback_enabled: feedbackOn(),   // 📣 反馈中心开关(后台「反馈」页):关 = 只有原来的求片
+        feedback_anon: feedbackOn() && ACCESS_PASSWORDS.length === 0,
         // 📺 直播(IPTV)：默认开启，设 LIVE_TV_DISABLED=1 关闭 → 前端隐藏直播区
         live_enabled: LIVE_TV_ENABLED,
         // ✂️ 剪掉插播后的清单托管可用(Safari 原生 HLS 播放前去插播要它;Vercel 无状态 → false)
@@ -1574,6 +2339,19 @@ app.get('/api/config', (req, res) => {
         // 🔔 推送可用(需 sqlite + web-push 依赖;密钥自动生成)/ ❤️ 服务器收藏可用(需 sqlite;没开就只用本机收藏)
         push_enabled: !!(webPush && webPush.enabled()),
         favorites_enabled: !!(favorites && favorites.enabled()),
+        // 🎙️ 语音搜索走服务器转文字(配了 Workers AI 才有;没有时前端退回浏览器自带的识别)
+        voice_asr: VOICE_ENABLED,
+        // ✨ AI 找片(配了 Workers AI 才有)
+        ai_find: !!aiFind,
+        // 📚 片单存服务器 / 分享可用(需 sqlite;没开就只存本机、不能分享)
+        playlists_enabled: !!(playlists && playlists.enabled()),
+        // 🔥 首页热门片单 / 片单广场(站长后台能关)、能不能投稿(要同步账号,站长后台能关)
+        hot_playlists: !!(hotPlaylists && hotPlaylists.boardOn()),
+        hot_pl_submit: !!(hotPlaylists && hotPlaylists.submitOn()),
+        // 📱 安卓 App 下载({ page:'/app', version, size, minAndroid } 或 null;前端右下角的 APP 按钮看它)
+        app_download: appDownload ? appDownload.configField(req) : null,
+        // 💬 评论 + 用户弹幕(需 sqlite;COMMENTS_DISABLE=1 关)
+        comments_enabled: !!(comments && comments.enabled()),
         // 🚫 封禁：站长在后台封了这个用户 → 前端锁屏
         banned: isBanned(userToken)
     });
@@ -1814,11 +2592,14 @@ app.post('/api/settings/push', (req, res) => {
     }
 });
 
-// ========== ⏭️ 跳过片头 API：共享的片头/片尾时间标记(众包 + 客户端音频指纹自动学习上报) ==========
+// ========== ⏭️ 跳过片头 API：共享的片头/片尾时间标记(客户端音频指纹自动学习上报) ==========
 // 存储走 cacheManager KV(category='intro')——json/sqlite/memory 全兼容,不像历史同步只限 sqlite。
-// 键 = 归一剧名|线路site_key(不同线路时间轴不同,不能混用);值 = { "<集号>": {os,oe,ed,v,ev,src,at,bs,be,bv} } 整剧一条。
+// 键 = 归一剧名|线路site_key(不同线路时间轴不同,不能混用);值 = { "<集号>|<通道>[|<部分>]": {os,oe,mv,pid,pend,bs,be,bmv,ed,emv,at} } 整剧一条。
 // 必须按【集】存:每集冷开场长度不同,片头起点不同;不能按剧存一个时间。
-// bs/be = 可选"开头贴片"区间(网络视听许可证/平台方片头贴片,与片头曲是两个独立可跳区间),bv = 其票数。
+// bs/be = 可选"开头贴片"区间(网络视听许可证/平台方片头贴片,与片头曲是两个独立可跳区间)。线上旧数据里的 v/bv/ev/src 留着不读。
+// mv/emv = 片头/片尾是新算法算的,bmv = 贴片算法版本(3 才自动跳,2 只亮按钮)(合并规则见 lib/intro-marks);pid/pend = 学习对 id、待确认(第三集确认);miss/mt = 墓碑(这一集算不出来,1 定位不中 2 学不出 3 两样都不中)及时间。
+// 部分 = 同一期的上/中/下(1/2/3),各用各的标记;老页面不带,写不到这些键上。
+const { MARK_V: INTRO_MARK_V, BUMP_V: INTRO_BUMP_V, mergeOp: introMergeOp, mergeBump: introMergeBump, mergeOutro: introMergeOutro, applyMiss: introApplyMiss, settlePair: introSettlePair, marksForRead: introMarksForRead } = require('./lib/intro-marks');
 const INTRO_TTL = 365 * 24 * 3600;   // 秒。每次写入续期
 function introNormTitle(s) {
     // 与前端 _introTitleKey 保持一致：去括号内容/空格/标点,小写。改这里必须同步改前端。
@@ -1831,11 +2612,13 @@ const introLimiter = rateLimit({ windowMs: 60 * 1000, max: 60, keyGenerator: ipK
 app.get('/api/intro/marks', introLimiter, (req, res) => {
     const title = String(req.query.title || '').trim();
     if (!title) return res.json({ marks: {} });
+    // ⏭️ 配了访问密码时,没登录的不给片头片尾标记
+    if (!memberOrOpen(reqToken(req))) { res.set('Cache-Control', 'no-store'); return res.json({ marks: {}, needLogin: true }); }
     const map = cacheManager.get('intro', introKey(title, req.query.site)) || {};
-    res.json({ marks: map });
+    res.json({ marks: introMarksForRead(map) });
 });
 
-// 提交一集的片头/片尾标记(手动标记或客户端音频指纹/包络自动学习)。登录站点即可提交(限流防刷)。
+// 提交一集的片头/片尾标记(客户端音频指纹/包络自动学习)。登录站点即可提交(限流防刷)。
 app.post('/api/intro/mark', introLimiter, (req, res) => {
     try {
         const b = req.body || {};
@@ -1853,14 +2636,13 @@ app.post('/api/intro/mark', introLimiter, (req, res) => {
         const hasOp = opProvided && isFinite(os) && isFinite(oe);
         let ed = b.ed_start == null ? null : Math.round(Number(b.ed_start) * 10) / 10;
         const dur = b.duration == null ? null : Math.round(Number(b.duration) * 10) / 10;
-        const src = b.src === 'manual' ? 'manual' : 'auto';
         // 🧭 时间轴通道:'f'=经去广告代理(贴片/中插已剔除) / 'r'=原始(直连/nofilter)。同一集两条通道时间轴差=被删广告时长,
-        //    票池必须分开(键 ep|ch),否则两边互相削票/加权平均出一个谁都不对的值 → 用户看到"跳过片头多跳二十秒"。
+        //    必须分开存(键 ep|ch),否则两边互相覆盖,观众看到的是另一条时间轴的值 → "跳过片头多跳二十秒"。
         //    老客户端不带 ch → 继续用裸 ep 键(老行为)。
         const ch = b.ch === 'f' || b.ch === 'r' ? b.ch : null;
-        // 校验：ep 放宽到 8 位(综艺用日期做集号,如 20240105);片头起点前 25 分钟内、时长 10~150s(挡"整段5分钟片头"的滥用载荷)
+        // 校验：ep 放宽到 8 位(综艺用日期做集号,如 20240105);片头起点前 25 分钟内、时长 10~240s(挡滥用载荷;曾是 150s,修掉中段掉窗后真实片头已到 144s,新页面超限按算不出记墓碑,不会反复重算)
         if (!title || !site || !Number.isInteger(ep) || ep < 0 || ep > 99999999) return res.status(400).json({ error: 'bad params' });
-        if (opProvided && (!hasOp || os < 0 || oe <= os || os > 1500 || (oe - os) < 10 || (oe - os) > 150)) return res.status(400).json({ error: 'bad range' });
+        if (opProvided && (!hasOp || os < 0 || oe <= os || os > 1500 || (oe - os) < 10 || (oe - os) > 240)) return res.status(400).json({ error: 'bad range' });
         const validDur = isFinite(dur) && dur > 0 && dur <= 6 * 3600 ? dur : null;
         if (ed != null && (!isFinite(ed) || ed <= 0 || ed > 6 * 3600 || (hasOp && ed <= oe) || (validDur && (ed < validDur * 0.45 || ed > validDur - 2)))) ed = null;
         // 可选"开头贴片"区间(网络视听许可证/平台方片头贴片):必须贴近片头部(起点≤120s)、3~90s、且在片头曲之前;非法就静默丢弃不拒整单
@@ -1869,48 +2651,29 @@ app.post('/api/intro/mark', introLimiter, (req, res) => {
         if (!hasOp || bs == null || be == null || !isFinite(bs) || !isFinite(be) || bs < 0 || bs > 120 || be <= bs || (be - bs) < 3 || (be - bs) > 90 || be > os + 5) { bs = null; be = null; }
         const key = introKey(title, site);
         const map = cacheManager.get('intro', key) || {};
-        const epKey = ch ? (ep + '|' + ch) : String(ep);
+        // 同一期的上/中/下各用各的标记:ep 已被日期式集号占满 8 位,所以部分单独进键。老页面不带这个字段,键不变
+        const part = ch && (b.part === 1 || b.part === 2 || b.part === 3) ? b.part : 0;
+        const epKey = ch ? (ep + '|' + ch + (part ? '|' + part : '')) : String(ep);
         const old = map[epKey];
-        if (ed != null && !hasOp && old && old.oe > old.os && ed <= old.oe) ed = null;
-        if (!hasOp && ed == null) return res.status(400).json({ error: 'bad range' });
-        // 贴片区间独立计票收敛(和 os/oe 同一套 ±5s 加权/削票模型)
-        const mergeBump = (rec, oldRec) => {
-            const obs = oldRec && oldRec.be > oldRec.bs ? oldRec : null;
-            if (bs == null) { if (obs) { rec.bs = obs.bs; rec.be = obs.be; rec.bv = obs.bv || 1; } return rec; }
-            if (obs && Math.abs(obs.bs - bs) <= 5 && Math.abs(obs.be - be) <= 5) {
-                const w = Math.min(obs.bv || 1, 9);
-                rec.bs = Math.round((obs.bs * w + bs) / (w + 1) * 10) / 10; rec.be = Math.round((obs.be * w + be) / (w + 1) * 10) / 10; rec.bv = Math.min((obs.bv || 1) + 1, 99);
-            } else if (!obs || (obs.bv || 1) <= 1) { rec.bs = bs; rec.be = be; rec.bv = 1; }
-            else { rec.bs = obs.bs; rec.be = obs.be; rec.bv = (obs.bv || 1) - 1; }
-            return rec;
-        };
-        const mergeOutro = (rec, oldRec) => {
-            const obs = oldRec && oldRec.ed > 0 ? oldRec : null;
-            if (ed == null) { if (obs) { rec.ed = obs.ed; rec.ev = obs.ev || 1; } return rec; }
-            if (obs && Math.abs(obs.ed - ed) <= 8) {
-                const w = Math.min(obs.ev || 1, 9);
-                rec.ed = Math.round((obs.ed * w + ed) / (w + 1) * 10) / 10;
-                rec.ev = Math.min((obs.ev || 1) + 1, 99);
-            } else if (!obs || (obs.ev || 1) <= 1) { rec.ed = ed; rec.ev = 1; }
-            else { rec.ed = obs.ed; rec.ev = (obs.ev || 1) - 1; }
-            return rec;
-        };
-        if (!hasOp) {
-            map[epKey] = mergeOutro(mergeBump({ ...(old || {}), os: old?.os || 0, oe: old?.oe || 0, v: old?.v || 0, src: old?.src || src, at: Date.now() }, old), old);
-        } else if (old && Math.abs(old.os - os) <= 5 && Math.abs(old.oe - oe) <= 5) {
-            // 与现值一致(±5s)：加权平均收敛 + 计票(封顶防溢出)
-            const w = Math.min(old.v || 1, 9);
-            map[epKey] = mergeOutro(mergeBump({ os: Math.round((old.os * w + os) / (w + 1) * 10) / 10, oe: Math.round((old.oe * w + oe) / (w + 1) * 10) / 10, v: Math.min((old.v || 1) + 1, 99), src: old.src === 'manual' ? 'manual' : src, at: Date.now() }, old), old);
-        } else if (!old || (old.v || 1) <= 1 || (src === 'manual' && old.src !== 'manual' && (old.v || 1) <= 2)) {
-            // 无旧值 / 旧值只有 1 票 / 人工标记纠正低票自动值 → 覆盖
-            map[epKey] = mergeOutro(mergeBump({ os, oe, v: 1, src, at: Date.now() }, old), old);
-        } else {
-            // 与多票旧值冲突：削旧值一票(不直接推翻共识,但也不让先到的错值/被刷值永久钉死——
-            // 诚实多数持续提交正确值会把错值削到 1 票后取而代之,eventual 纠偏)
-            const nv = (old.v || 1) - 1;
-            if (nv <= 1) map[epKey] = mergeOutro(mergeBump({ os, oe, v: 1, src, at: Date.now() }, old), old);
-            else { old.v = nv; old.at = Date.now(); map[epKey] = mergeOutro(mergeBump(old, old), old); }
-        }
+        // 🧭 老页面留下的裸键(不带 ch)是每条通道读取时的兜底(m[ep|ch] || m[ep]),ep|ch 一落地就把它遮住了:只写一个墓碑或片尾,旧片头按钮和片尾就都没了。
+        //    所以第一次写 ep|ch 要把裸键的内容带过来。片头值怎么合只看 ep|ch 自己(old);带上部分的键没有兜底,裸键分不清是上半还是下半
+        const base = old || (ch && !part ? map[String(ep)] : undefined);
+        if (ed != null && !hasOp && base && base.oe > base.os && ed <= base.oe) ed = null;
+        const miss = !opProvided && (b.miss === 1 || b.miss === 2 || b.miss === 3) && b.mv === INTRO_MARK_V ? b.miss : 0;   // 🪦 墓碑只来自新页面,且不能夹带时间
+        if (!hasOp && ed == null && !miss) return res.status(400).json({ error: 'bad range' });
+        const mv2 = b.mv === INTRO_MARK_V;
+        // 学习对 id:这一对算出来的标记和包络都带它,第三集确认只认它(见 lib/intro-marks)
+        const pid = mv2 && typeof b.pid === 'string' && /^[a-z0-9]{4,24}$/.test(b.pid) ? b.pid : '';
+        const pend = mv2 && b.pend === 1;
+        const incBump = { bs, be, mv: mv2 ? INTRO_MARK_V : 0, bmv: mv2 && b.bmv === INTRO_BUMP_V ? INTRO_BUMP_V : 0, pend };
+        const incOutro = { ed, emv: b.emv === INTRO_MARK_V ? INTRO_MARK_V : 0 };
+        const now = Date.now();
+        let rec;
+        if (hasOp) rec = introMergeOp(old, { os, oe, mv: mv2 ? INTRO_MARK_V : 0, pid, pend }, now);
+        else if (miss) rec = introApplyMiss(base, miss, now);
+        else rec = { ...(base || {}), os: base?.os || 0, oe: base?.oe || 0, at: now };
+        map[epKey] = introMergeOutro(introMergeBump(rec, base, incBump), base, incOutro);
+        if (hasOp) introSettlePair(map, epKey, { mv: mv2 ? INTRO_MARK_V : 0, pid, pend });
         if (ch && map[epKey]) map[epKey].ch = ch;
         // 单剧集数上限(防灌爆一条 KV)
         const keys = Object.keys(map);
@@ -1931,6 +2694,7 @@ app.post('/api/intro/mark', introLimiter, (req, res) => {
 //   借用的包络客户端必须实测定位命中才会转正回传登记到本线路,失配自动回退冷启动学习——坏/不匹配数据自灭,不会长期占坑。
 const INTRO_ENV_TTL = 365 * 24 * 3600;   // 秒。每次写入/被采用回传都会续期
 const INTRO_ENV_B64 = /^[A-Za-z0-9+/]+={0,2}$/;
+const INTRO_ENV_DV = 2;   // 片头包络组件版本,与前端 IntroCore.ENV_DV 一致
 
 // 拉取某剧某线路的包络;本线路没有时借同剧其它线路最新一条(borrowed=true)
 app.get('/api/intro/env', introLimiter, (req, res) => {
@@ -1939,17 +2703,33 @@ app.get('/api/intro/env', introLimiter, (req, res) => {
     const norm = introNormTitle(title);
     if (!norm) return res.json({ env: null });
     const site = String(req.query.site || '').slice(0, 40);
+    // dv=新页面要的片头组件版本:本线路的片头是旧版时,顺带给一份别的线路的新版片头(片尾/贴片还用本线路的);老页面不带 dv,行为不变
+    const wantDv = req.query.dv === String(INTRO_ENV_DV);
+    const isNew = r => !!(r && r.d && r.dv === INTRO_ENV_DV);
     const exact = cacheManager.get('introenv', norm + '|' + site);
-    if (exact) return res.json({ env: exact, from: site, borrowed: false });
-    let best = null, bestKey = '';
+    if (exact && (!wantDv || isNew(exact))) return res.json({ env: exact, from: site, borrowed: false });
+    let best = null, bestKey = '', bestNew = null, bestNewKey = '';
     for (const { key, value } of cacheManager.list('introenv', norm + '|')) {
-        if (value && value.v === 2 && (value.at || 0) > (best ? best.at || 0 : -1)) { best = value; bestKey = key; }
+        if (!value || value.v !== 2) continue;
+        if ((value.at || 0) > (best ? best.at || 0 : -1)) { best = value; bestKey = key; }
+        // 新版片头优先借最长的:短包络定位命中也只能跳短的一截,转正后还不会再重算(一样长才看新旧)
+        const durNew = value.dur || 0, durBest = bestNew ? bestNew.dur || 0 : -1;
+        if (isNew(value) && (durNew > durBest || (durNew === durBest && (value.at || 0) > (bestNew.at || 0)))) { bestNew = value; bestNewKey = key; }
     }
-    if (!best) return res.json({ env: null });
-    res.json({ env: best, from: bestKey.slice(norm.length + 1), borrowed: true });
+    if (exact) {
+        const introBorrow = bestNew ? { dv: bestNew.dv, pid: bestNew.pid, peps: bestNew.peps, psite: bestNew.psite, pk: bestNew.pk, d: bestNew.d, sec: bestNew.sec, dur: bestNew.dur, maxStart: bestNew.maxStart || 0, from: bestNewKey.slice(norm.length + 1) } : undefined;
+        return res.json({ env: exact, from: site, borrowed: false, introBorrow });
+    }
+    const pick = wantDv && bestNew ? bestNew : best, pickKey = wantDv && bestNew ? bestNewKey : bestKey;
+    if (!pick) return res.json({ env: null });
+    res.json({ env: pick, from: pickKey.slice(norm.length + 1), borrowed: true });
 });
 
-// 上传学习成果包络。env 字段与客户端本地记录同构:{v:2, d,sec,dur,maxStart, bd,bdur, od,odur}
+// 上传学习成果包络。env 字段与客户端本地记录同构:{v:2, dv, pid, peps, psite, pk, d,sec,dur,maxStart, bd,bdur,bdv, od,odur}
+//   bdv=贴片包络算法版本(3 = 新算法学的,和标记的 bmv 同一个数):老页面传来的、没版本的 bd 盖不掉 bdv:3 的 bd;没版本的 bd 新页面定位出来只亮按钮
+//   pid/peps=学出这条片头包络的学习对 id 和那两集的集号,在学习对之外的集定位命中才算确认(第三集确认,见 lib/intro-marks)。
+//   psite/pk=学出它的线路、集号体系(d 日期 j 第N集 q 第N期):同一期在别的线路上可能是另一个数字,集号比得上才算确认,客户端判(IntroCore.pairWitness),转正登记到别的线路也不变。
+//   dv=片头组件版本(新算法=2;片尾算法没变,贴片看 bdv,记录级 v 仍是 2,老页面照样能读能传):老页面传来的 d 盖不掉新版 d,新版 d 可以盖旧版 d。
 //   d=片头曲包络 bd=开头贴片包络 od=片尾包络(都是 base64(Uint8) 10Hz 采样;量化不损 Pearson——尺度无关)。
 // 组件级合并:来的组件覆盖,没带的组件保留旧值(先学出片头、后学出片尾的两次上传互不 clobber)。
 app.post('/api/intro/env', introLimiter, (req, res) => {
@@ -1970,18 +2750,32 @@ app.post('/api/intro/env', introLimiter, (req, res) => {
         const bytesOf = s => Math.floor(s.length * 3 / 4) - (s.endsWith('==') ? 2 : s.endsWith('=') ? 1 : 0);
         const b64 = (s, max, sec) => (typeof s === 'string' && s.length >= 40 && s.length <= max && INTRO_ENV_B64.test(s) && sec != null && Math.abs(bytesOf(s) / 10 - sec) <= 3) ? s : null;
         const rec = { v: 2, at: Date.now() };
-        const sec = num(e.sec, 10, 400), dur = num(e.dur, 10, 160), d = b64(e.d, 5600, sec);
-        if (d && dur) { rec.d = d; rec.sec = sec; rec.dur = dur; rec.maxStart = num(e.maxStart, 0, 1500) || 0; }
+        const sec = num(e.sec, 10, 400), dur = num(e.dur, 10, 250), d = b64(e.d, 5600, sec);
+        if (d && dur) {
+            rec.d = d; rec.sec = sec; rec.dur = dur; rec.maxStart = num(e.maxStart, 0, 1500) || 0;
+            if (e.dv === INTRO_ENV_DV) {
+                rec.dv = INTRO_ENV_DV;
+                if (typeof e.pid === 'string' && /^[a-z0-9]{4,24}$/.test(e.pid) && Array.isArray(e.peps) && e.peps.length === 2 && e.peps.every(x => Number.isInteger(x) && x >= 0 && x <= 99999999)) {
+                    rec.pid = e.pid; rec.peps = e.peps;
+                    if (typeof e.psite === 'string' && e.psite.length >= 1 && e.psite.length <= 40) rec.psite = e.psite;
+                    if (e.pk === 'd' || e.pk === 'j' || e.pk === 'q') rec.pk = e.pk;
+                }
+            }
+        }
         const bdur = num(e.bdur, 3, 90), bd = b64(e.bd, 1200, bdur);
-        if (bd) { rec.bd = bd; rec.bdur = bdur; }
+        if (bd) { rec.bd = bd; rec.bdur = bdur; if (e.bdv === INTRO_BUMP_V) rec.bdv = INTRO_BUMP_V; }
         const odur = num(e.odur, 10, 160), od = b64(e.od, 2400, odur);
         if (od) { rec.od = od; rec.odur = odur; }
         if (!rec.d && !rec.od) return res.status(400).json({ error: 'no payload' });
         const key = introNormTitle(title) + '|' + site;
         const old = cacheManager.get('introenv', key);
         if (old && old.v === 2) {
-            if (!rec.d && old.d) { rec.d = old.d; rec.sec = old.sec; rec.dur = old.dur; rec.maxStart = old.maxStart || 0; }
-            if (!rec.bd && old.bd) { rec.bd = old.bd; rec.bdur = old.bdur; }
+            if (old.d && (!rec.d || (old.dv === INTRO_ENV_DV && rec.dv !== INTRO_ENV_DV))) {
+                rec.d = old.d; rec.sec = old.sec; rec.dur = old.dur; rec.maxStart = old.maxStart || 0;
+                if (old.dv) rec.dv = old.dv; else delete rec.dv;
+                if (old.pid) { rec.pid = old.pid; rec.peps = old.peps; if (old.psite) rec.psite = old.psite; if (old.pk) rec.pk = old.pk; }
+            }
+            if (old.bd && (!rec.bd || (old.bdv === INTRO_BUMP_V && rec.bdv !== INTRO_BUMP_V))) { rec.bd = old.bd; rec.bdur = old.bdur; if (old.bdv) rec.bdv = old.bdv; else delete rec.bdv; }
             if (!rec.od && old.od) { rec.od = old.od; rec.odur = old.odur; }
         }
         cacheManager.set('introenv', key, rec, INTRO_ENV_TTL);
@@ -2015,23 +2809,45 @@ function accountsResync() {
 }
 
 // ========== 用户统计/封禁 助手 ==========
-// 记录用户活跃(last_active)、登录(last_login)、身份标签(label=email)。在历史同步/求片/登录处调用。
+// 记录用户活跃(last_active)、登录(last_login)、身份标签(label=email,只收和机场令牌对得上的,见 v2bLabelOf)。在历史同步/求片/登录处调用。
 function touchUser(token, opts) {
     opts = opts || {};
     if (!REQ_DB_OK() || !token) return;
     try {
         const now = Date.now();
+        const label = v2bLabelOf(token, opts.label) || null;
         const exists = cacheManager.db.prepare('SELECT 1 FROM user_stats WHERE user_token = ?').get(token);
         if (exists) {
             // first_seen 可能为空(后台封禁时给没记录的 token 插的行),第一次真活跃时补上
             cacheManager.db.prepare('UPDATE user_stats SET last_active = ?, first_seen = COALESCE(first_seen, ?), last_login = COALESCE(?, last_login), label = COALESCE(?, label) WHERE user_token = ?')
-                .run(now, now, opts.login ? now : null, (opts.label && String(opts.label).trim()) ? String(opts.label).trim() : null, token);
+                .run(now, now, opts.login ? now : null, label, token);
         } else {
             cacheManager.db.prepare('INSERT INTO user_stats (user_token, label, first_seen, last_login, last_active, banned) VALUES (?, ?, ?, ?, ?, 0)')
-                .run(token, (opts.label && String(opts.label).trim()) ? String(opts.label).trim() : null, now, opts.login ? now : null, now);
+                .run(token, label, now, opts.login ? now : null, now);
         }
     } catch (e) { /* 统计失败不影响主流程 */ }
 }
+// 清掉以前贴错的身份标签:和令牌对不上的 user_stats.label / content_requests.user_label 置空,
+//   后台回落成「独立密码: xxx」/「v2board用户#…」,真机场用户下次同步/登录会按自己的邮箱补回。幂等,每次启动扫一遍(只看有标签的行)。
+function cleanMismatchedLabels() {
+    if (!REQ_DB_OK()) return;
+    try {
+        const db = cacheManager.db;
+        const clrUser = db.prepare('UPDATE user_stats SET label = NULL WHERE user_token = ?');
+        const clrReq = db.prepare('UPDATE content_requests SET user_label = NULL WHERE id = ?');
+        let nu = 0, nr = 0;
+        db.transaction(() => {
+            for (const r of db.prepare("SELECT user_token, label FROM user_stats WHERE label IS NOT NULL AND label != ''").all()) {
+                if (!v2bLabelOf(r.user_token, r.label)) { clrUser.run(r.user_token); nu++; }
+            }
+            for (const r of db.prepare("SELECT id, user_token, user_label FROM content_requests WHERE user_label IS NOT NULL AND user_label != ''").all()) {
+                if (!v2bLabelOf(r.user_token, r.user_label)) { clrReq.run(r.id); nr++; }
+            }
+        })();
+        if (nu || nr) console.log(`[身份标签] 清掉和令牌对不上的: 用户 ${nu} 行, 求片 ${nr} 行`);
+    } catch (e) { console.warn('[身份标签] 清理失败:', e.message); }
+}
+setImmediate(cleanMismatchedLabels);
 function isBanned(token) {
     if (!REQ_DB_OK() || !token) return false;
     try { const r = cacheManager.db.prepare('SELECT banned FROM user_stats WHERE user_token = ?').get(token); return !!(r && r.banned); }
@@ -2055,55 +2871,188 @@ function tmdbPosterPath(p) {
     return m ? '/' + m[1] : '';
 }
 
-// 提交求片（需登录账号）
-app.post('/api/requests', (req, res) => {
+// 📣 反馈中心:求片 / 播放问题 / 其他建议,同一张 content_requests 表(kind 区分,老行为空 = 求片),接口还是这几个。
+//   · 登录用户按令牌;没登录的访客按本机随机生成的 anon 键(只存它的哈希 'anon:…',回复只在同一台设备「我的反馈」里看得到)。
+//     整站登录墙开着(配了访问密码)时访客进不来,接口也不收访客的。
+//   · 限流:每 IP 每分钟 6 次(express-rate-limit);访客按 IP(加盐哈希)每小时 3 条、每天 10 条,全站访客每天合计 300 条;
+//     登录用户每人每天 20 条;没处理完的求片每人 3 条(老规矩)、播放问题 + 其他建议合计 5 条。
+const FB_KINDS = ['request', 'playback', 'other'];
+const FB_CATS = ['stall', 'fail', 'audio', 'ad', 'danmaku', 'wrong', 'other'];   // 卡顿 / 播不了 / 声音 / 广告 / 弹幕错位 / 内容集数不对 / 其他
+const FB_STATUSES = ['pending', 'processing', 'need_info', 'fulfilled', 'rejected'];
+const FB_ANON_RE = /^[A-Za-z0-9_-]{16,64}$/;
+const FB_ANON_DAILY_CAP = 300;
+// 📣 反馈中心总开关(站长后台「反馈」页顶上那一行,改了立刻生效):
+//   开 = 首页右下角「反馈」按钮、播放页「反馈」按钮 / 齿轮「反馈问题」、能报播放问题 / 提建议、没登录也能提交(整站登录墙开着时除外)
+//   关 = 只剩原来的求片(要登录);已经收到的反馈后台照常能看能回。
+//   存 cache.db 的 feedback_settings(k='on','1' / '0');没设过 = FEEDBACK_DEFAULT_ON(默认关:自己部署一般是自用,用不上;v2board 分支默认开)
+const FEEDBACK_DEFAULT_ON = false;
+let _fbOn = null, _fbOnAt = 0, _fbTable = null;
+function fbSettingsDb() {
+    const d = REQ_DB_OK() ? cacheManager.db : null;
+    if (d && _fbTable !== d) { d.exec('CREATE TABLE IF NOT EXISTS feedback_settings (k TEXT PRIMARY KEY, v TEXT)'); _fbTable = d; }
+    return d;
+}
+function feedbackSaved() {
+    try { const d = fbSettingsDb(); const r = d && d.prepare("SELECT v FROM feedback_settings WHERE k = 'on'").get(); return r ? r.v : null; } catch (e) { return null; }
+}
+function feedbackOn() {
+    if (!ADMIN_TOKEN || !REQ_DB_OK()) return false;   // 没 ADMIN_TOKEN = 求片 / 反馈整个关;没 sqlite 存不了
+    const t = Date.now();
+    if (_fbOn === null || t - _fbOnAt > 30e3) {
+        const v = feedbackSaved();
+        _fbOn = v === '1' ? true : v === '0' ? false : FEEDBACK_DEFAULT_ON;
+        _fbOnAt = t;
+    }
+    return _fbOn;
+}
+const fbAnonToken = (k) => 'anon:' + crypto.createHash('sha256').update('fb|' + k).digest('hex').slice(0, 32);
+const fbIpHash = (req) => crypto.createHash('sha256').update('fbip|' + ADMIN_TOKEN + '|' + (getClientIP(req) || req.ip || '')).digest('hex').slice(0, 16);
+// 自动带上的播放信息:只收白名单里的键、只收字符串 / 数字 / 布尔,字符串按键截断(数字给 0 = 不收字符串)
+const FB_CTX_KEYS = {
+    title: 200, ep: 100, epIdx: 0, epTotal: 0, line: 100, site: 80, res: 20, w: 0, h: 0, t: 0, dur: 0, url: 1000, chan: 30, info: 120,
+    err: 200, rs: 0, ns: 0, buf: 0, paused: 0, muted: 0, vol: 0, dm: 0, dmOff: 0, adcut: 60, ua: 400, dev: 40, scr: 40, net: 20,
+    lang: 20, tz: 60, theme: 40, sw: 40, page: 300, app: 40, logged: 0, at: 0, live: 0
+};
+function fbCleanCtx(c) {
+    if (!c || typeof c !== 'object' || Array.isArray(c)) return '';
+    const o = {};
+    for (const k of Object.keys(FB_CTX_KEYS)) {
+        if (!Object.prototype.hasOwnProperty.call(c, k)) continue;
+        const v = c[k], max = FB_CTX_KEYS[k];
+        if (typeof v === 'boolean') o[k] = v;
+        else if (typeof v === 'number' && Number.isFinite(v)) o[k] = Math.round(v * 100) / 100;
+        else if (typeof v === 'string' && max > 0) { const s = v.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max); if (s) o[k] = s; }
+    }
+    const s = JSON.stringify(o);
+    return s === '{}' ? '' : s;
+}
+// 这次请求是谁的:{ owners: [令牌…], err } —— 带了 token 就必须有效(无效 401,不悄悄退成访客,免得记到别人名下);
+//   mine / cancel 可以同时带 token + anon(登录前在这台设备交过的反馈,登录后也看得到)
+function fbOwners(src, allowBoth) {
+    const token = src && src.token, anon = src && src.anon;
+    const owners = [];
+    if (token) {
+        if (!ownToken(token)) return { err: [401, { error: 'Invalid token' }] };
+        if (isBanned(token)) return { err: [403, { error: 'banned', banned: true }] };
+        owners.push(token);
+    }
+    if ((allowBoth || !owners.length) && typeof anon === 'string' && FB_ANON_RE.test(anon)) owners.push(fbAnonToken(anon));
+    if (!owners.length) return { err: [401, { error: 'Missing token' }] };
+    return { owners };
+}
+//   每分钟 6 次只管没带有效令牌的(访客 / 乱发的);登录用户有每天 20 条兜着
+const feedbackBurst = rateLimit({
+    windowMs: 60 * 1000, max: 6, legacyHeaders: false, keyGenerator: ipKey,
+    skip: (req) => ownToken(req.body && req.body.token),
+    handler: (req, res) => { res.set('Cache-Control', 'no-store'); res.status(429).json({ error: '提交太频繁了，歇一会儿再试' }); }
+});
+
+// 提交求片 / 反馈
+app.post('/api/requests', feedbackBurst, (req, res) => {
     if (!ADMIN_TOKEN) return res.status(403).json({ error: '求片功能未开启' });  // 未配 ADMIN_TOKEN = 功能关闭
-    const { token, name, tmdb_id, poster, note, label, year, aka, cast } = req.body || {};
-    if (!token || !name || !String(name).trim()) return res.status(400).json({ error: 'Missing token or name' });
-    if (!PASSWORD_HASH_MAP[token]) return res.status(401).json({ error: 'Invalid token' });
-    if (isBanned(token)) return res.status(403).json({ error: 'banned', banned: true });
+    const b = req.body || {};
+    const kind = FB_KINDS.includes(b.kind) ? b.kind : 'request';
+    const { name, tmdb_id, poster, note, label, year, aka, cast } = b;
+    const who = fbOwners(b, false);
+    if (who.err) return res.status(who.err[0]).json(who.err[1]);
+    const owner = who.owners[0], isAnon = owner.startsWith('anon:');
+    if (kind !== 'request' && !feedbackOn()) return res.status(403).json({ error: '站长没有开启问题反馈' });
+    if (isAnon && (ACCESS_PASSWORDS.length > 0 || !feedbackOn())) return res.status(401).json({ error: '请先登录', need_login: true });
+    const ctx = kind !== 'request' ? fbCleanCtx(b.ctx) : '';   // 其他建议也带(只有设备 / 浏览器 / 页面这些),界面问题好复现
+    let title = String(name || '').trim();
+    const noteS = String(note || '').trim().slice(0, 500);
+    if (kind === 'playback' && !title) { try { title = String((JSON.parse(ctx || '{}').title) || '').trim(); } catch (e) { } }
+    if (kind === 'other' && !title) title = noteS.split('\n')[0].slice(0, 40);
+    if (kind === 'other' && noteS.length < 2) return res.status(400).json({ error: '写一句你的建议吧' });
+    if (!title) return res.status(400).json({ error: kind === 'request' ? 'Missing token or name' : '缺少片名' });
     if (!REQ_DB_OK()) return res.json({ ok: false, message: 'SQLite not available' });
-    touchUser(token, { label });  // 记录活跃 + 身份标签(email)
+    if (!isAnon) touchUser(owner, { label });  // 记录活跃 + 身份标签(email)
     try {
-        // 防刷：单用户待处理(pending)上限 3
-        const pending = cacheManager.db.prepare("SELECT COUNT(*) c FROM content_requests WHERE user_token = ? AND status = 'pending'").get(token).c;
-        if (pending >= 3) return res.status(429).json({ error: '最多同时有 3 条待处理的求片，请等已有的处理完或先撤销' });
-        const now = Date.now();
-        const info = cacheManager.db.prepare(`INSERT INTO content_requests (user_token, user_label, name, tmdb_id, poster, note, year, aka, cast_info, status, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`).run(
-            token, String(label || '').slice(0, 120), String(name).trim().slice(0, 200),
-            String(tmdb_id || '').slice(0, 40), tmdbPosterPath(poster), String(note || '').slice(0, 500),
-            String(year || '').slice(0, 20), String(aka || '').slice(0, 200), String(cast || '').slice(0, 200), now, now);
+        const db = cacheManager.db, now = Date.now(), ipH = fbIpHash(req);
+        if (isAnon) {
+            // 只数同一 IP 上访客交的(登录用户在同一个网络里交的不算进访客的份)
+            const c = db.prepare("SELECT COALESCE(SUM(created_at > ?), 0) h, COUNT(*) d FROM content_requests WHERE ip_hash = ? AND created_at > ? AND user_token >= 'anon:' AND user_token < 'anon;'").get(now - 3600e3, ipH, now - 86400e3);
+            if (c.h >= 3) return res.status(429).json({ error: '没登录每小时最多提交 3 条，登录后不受这个限制' });
+            if (c.d >= 10) return res.status(429).json({ error: '没登录每天最多提交 10 条，登录后不受这个限制' });
+            const g = db.prepare("SELECT COUNT(*) n FROM content_requests WHERE user_token >= 'anon:' AND user_token < 'anon;' AND created_at > ?").get(now - 86400e3).n;
+            if (g >= FB_ANON_DAILY_CAP) return res.status(429).json({ error: '今天没登录的反馈太多了，登录后再提交吧' });
+        } else {
+            const d = db.prepare('SELECT COUNT(*) n FROM content_requests WHERE user_token = ? AND created_at > ?').get(owner, now - 86400e3).n;
+            if (d >= 20) return res.status(429).json({ error: '今天提交得太多了，明天再来吧' });
+        }
+        if (kind === 'request') {
+            // 防刷：单用户待处理(pending)上限 3
+            const pending = db.prepare("SELECT COUNT(*) c FROM content_requests WHERE user_token = ? AND COALESCE(kind, 'request') = 'request' AND status = 'pending'").get(owner).c;
+            if (pending >= 3) return res.status(429).json({ error: '最多同时有 3 条待处理的求片，请等已有的处理完或先撤销' });
+        } else {
+            const open = db.prepare("SELECT COUNT(*) c FROM content_requests WHERE user_token = ? AND COALESCE(kind, 'request') != 'request' AND status IN ('pending', 'processing')").get(owner).c;
+            if (open >= 5) return res.status(429).json({ error: '最多同时有 5 条没处理完的反馈，等处理完或先撤销几条' });
+        }
+        const info = db.prepare(`INSERT INTO content_requests (user_token, user_label, name, tmdb_id, poster, note, year, aka, cast_info, status, created_at, updated_at, kind, category, ctx, ip_hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`).run(
+            owner, isAnon ? '' : v2bLabelOf(owner, label).slice(0, 120), title.slice(0, 200),
+            kind === 'request' ? String(tmdb_id || '').slice(0, 40) : '', kind === 'request' ? tmdbPosterPath(poster) : '', noteS,
+            kind === 'request' ? String(year || '').slice(0, 20) : '', kind === 'request' ? String(aka || '').slice(0, 200) : '',
+            kind === 'request' ? String(cast || '').slice(0, 200) : '', now, now,
+            kind, kind === 'playback' ? (FB_CATS.includes(b.category) ? b.category : 'other') : '', ctx, ipH);
         if (userStats) userStats.invalidate();   // 📊 后台概览/用户列表的求片数有 20s 缓存
         res.json({ ok: true, id: info.lastInsertRowid });
     } catch (e) { console.error('[求片提交]', e.message); res.status(500).json({ error: 'Database error' }); }
 });
 
-// 撤销自己的求片（仅限本人；pending 或 need_info 可撤销）→ 让"上限 3"不至于把人卡死，
-// 也用于 need_info 补充重提时清掉旧的那条（避免同片堆积孤儿记录）。已履行/已拒绝的不可删。
+// 撤销自己的求片 / 反馈（仅限本人；pending 或 need_info 可撤销）→ 让"上限 3"不至于把人卡死，
+// 也用于 need_info 补充重提时清掉旧的那条（避免同片堆积孤儿记录）。已履行/已拒绝/处理中的不可删。
 app.post('/api/requests/cancel', (req, res) => {
-    const { token, id } = req.body || {};
-    if (!token || !PASSWORD_HASH_MAP[token]) return res.status(401).json({ error: 'Invalid token' });
-    if (isBanned(token)) return res.status(403).json({ error: 'banned', banned: true });
+    const b = req.body || {};
+    const who = fbOwners(b, true);
+    if (who.err) return res.status(who.err[0]).json(who.err[1]);
+    const id = b.id;
     if (!REQ_DB_OK() || !id) return res.status(400).json({ error: 'Bad request' });
     try {
-        const info = cacheManager.db.prepare("DELETE FROM content_requests WHERE id = ? AND user_token = ? AND status IN ('pending', 'need_info')").run(id, token);
+        const o = who.owners;
+        const info = cacheManager.db.prepare(`DELETE FROM content_requests WHERE id = ? AND user_token IN (?, ?) AND status IN ('pending', 'need_info')`).run(id, o[0], o[1] || o[0]);
         if (info.changes && userStats) userStats.invalidate();
         res.json({ ok: true, deleted: info.changes });
     } catch (e) { res.status(500).json({ error: 'Database error' }); }
 });
 
-// 我的求片
+// 我的求片 / 反馈(登录了也带上这台设备登录前用访客身份交的)
 app.get('/api/requests/mine', (req, res) => {
-    const token = req.query.token;
-    if (!token || !PASSWORD_HASH_MAP[token]) return res.status(401).json({ error: 'Invalid token' });
-    if (isBanned(token)) return res.status(403).json({ error: 'banned', banned: true });
+    const who = fbOwners(req.query || {}, true);
+    if (who.err) return res.status(who.err[0]).json(who.err[1]);
     if (!REQ_DB_OK()) return res.json({ requests: [] });
     try {
-        const rows = cacheManager.db.prepare(`SELECT id, name, tmdb_id, poster, note, year, aka, cast_info, status, fulfill_link, fulfill_note, created_at, updated_at
-            FROM content_requests WHERE user_token = ? ORDER BY created_at DESC LIMIT 100`).all(token);
+        const o = who.owners;
+        const rows = cacheManager.db.prepare(`SELECT id, name, tmdb_id, poster, note, year, aka, cast_info, status, fulfill_link, fulfill_note, created_at, updated_at,
+            COALESCE(kind, 'request') kind, category, ctx
+            FROM content_requests WHERE user_token IN (?, ?) ORDER BY created_at DESC LIMIT 100`).all(o[0], o[1] || o[0]);
         res.json({ requests: rows });
     } catch (e) { res.status(500).json({ error: 'Database error' }); }
+});
+
+// 📣 站长:反馈中心开关 —— GET 看现状;POST { enabled: true | false | null }(null = 回到默认)
+function feedbackState() {
+    const v = feedbackSaved();
+    return { enabled: feedbackOn(), saved: v === '1' ? true : v === '0' ? false : null, default: FEEDBACK_DEFAULT_ON, dbOk: !!REQ_DB_OK() };
+}
+app.get('/api/admin/feedback', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!adminTokenMatch(req.headers['x-admin-token'])) return res.status(403).json({ error: 'Forbidden' });
+    res.json(feedbackState());
+});
+app.post('/api/admin/feedback', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!adminTokenMatch(req.headers['x-admin-token'] || (req.body && req.body.admin))) return res.status(403).json({ error: 'Forbidden' });
+    const e = req.body && req.body.enabled;
+    if (e !== true && e !== false && e !== null) return res.status(400).json({ error: 'enabled 只能是 true / false / null' });
+    try {
+        const d = fbSettingsDb();
+        if (!d) return res.status(503).json({ error: '没有 sqlite,存不了这个开关' });
+        if (e === null) d.prepare("DELETE FROM feedback_settings WHERE k = 'on'").run();
+        else d.prepare("INSERT INTO feedback_settings (k, v) VALUES ('on', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").run(e ? '1' : '0');
+        _fbOn = null;   // 立刻生效
+        res.json(feedbackState());
+    } catch (err) { console.error('[反馈开关]', err.message); res.status(500).json({ error: 'Database error' }); }
 });
 
 // 站长：列出全部求片（用 ADMIN_TOKEN 鉴权）
@@ -2135,13 +3084,13 @@ app.post('/api/requests/admin', (req, res) => {
             if (userStats) userStats.invalidate();
             return res.json({ ok: true, deleted: true });
         }
-        const st = ['pending', 'fulfilled', 'rejected', 'need_info'].includes(status) ? status : 'fulfilled';
-        const prev = cacheManager.db.prepare('SELECT user_token, name, status FROM content_requests WHERE id = ?').get(id);
+        const st = FB_STATUSES.includes(status) ? status : 'fulfilled';   // processing = 处理中(反馈中心加的)
+        const prev = cacheManager.db.prepare('SELECT user_token, name, status, kind FROM content_requests WHERE id = ?').get(id);
         cacheManager.db.prepare(`UPDATE content_requests SET status = ?, fulfill_link = ?, fulfill_note = ?, updated_at = ? WHERE id = ?`)
             .run(st, String(fulfill_link || '').slice(0, 2000), String(fulfill_note || '').slice(0, 500), Date.now(), id);
         if (userStats) userStats.invalidate();
         // 🔔 状态真的变了才推送(只改链接/说明不打扰)
-        if (prev && prev.status !== st) notifyRequestStatus({ id, user_token: prev.user_token, name: prev.name, from: prev.status, to: st });
+        if (prev && prev.status !== st) notifyRequestStatus({ id, user_token: prev.user_token, name: prev.name, kind: prev.kind, from: prev.status, to: st });
         res.json({ ok: true });
     } catch (e) { console.error('[求片履行]', e.message); res.status(500).json({ error: 'Database error' }); }
 });
@@ -2154,6 +3103,28 @@ const adminAuthed = (req) => {
 
 // 用户统计列表/概览/详情 → 见 lib/user-stats(GET /api/admin/users|overview|user|shares|requests,SQL 聚合 + 20s 缓存)。
 // 旧实现同步 JSON.parse 最多 20 万行 user_history 估算时长,会阻塞事件循环把全站一起卡死,已删除。
+
+// 🗂️ 片库(片名索引)管理:各站是否关了搜索、索引进度,手动 探测 / 重建 / 清空 / 暂停 / 强制走或不走索引;试搜只查本地
+app.get('/api/admin/title-index', (req, res) => {
+    if (!adminAuthed(req)) return res.status(403).json({ error: 'Forbidden' });
+    if (!titleIndex) return res.json({ available: false, enabled: false, sites: [] });
+    try { res.json(Object.assign({ available: true }, titleIndex.status(), { titleFix: titleFix ? titleFix.status() : null })); }
+    catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.get('/api/admin/title-index/sample', (req, res) => {
+    if (!adminAuthed(req)) return res.status(403).json({ error: 'Forbidden' });
+    if (!titleIndex) return res.status(400).json({ error: '片名索引没启用' });
+    const site = String(req.query.site || ''), q = String(req.query.q || '').slice(0, 60);
+    try { res.json({ items: titleIndex.sample(site, q, 20) }); }
+    catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/api/admin/title-index/action', async (req, res) => {
+    if (!adminAuthed(req)) return res.status(403).json({ error: 'Forbidden' });
+    if (!titleIndex) return res.status(400).json({ error: '片名索引没启用' });
+    const { action, site } = req.body || {};
+    try { res.json(Object.assign({ available: true }, await titleIndex.action(String(action || ''), site ? String(site) : ''))); }
+    catch (e) { res.status(400).json({ error: e.message }); }
+});
 
 // 封禁 / 解封（被封用户：/api/config 返回 banned→前端锁屏；历史同步/求片接口一律 403）
 app.post('/api/admin/ban', (req, res) => {
@@ -2328,6 +3299,71 @@ app.get('/api/tmdb-proxy', async (req, res) => {
     }
 });
 
+// 🎯 播放页「相关推荐」(见 lib/related):豆瓣「喜欢这部的人也喜欢」→ 片库里有的才给 → 配 TMDB 海报;豆瓣没有 / 拉不到就用 TMDB 推荐。
+//    GET /api/related?name=&year=&kind=(movie|tv|anime|variety)&src=站:编号,站:编号(正在看的线路,拿豆瓣编号用,可空) → { from, items, pending? };
+//    pending = 豆瓣还在排队(限速,见 lib/related),先给 TMDB 的,前端过一会儿再问一次。RELATED_DISABLE=1 关
+let related = null;
+if (!envFlag('RELATED_DISABLE')) {
+    try {
+        related = require('./lib/related').createRelated({
+            httpGet: (url, o) => axios.get(url, { headers: o.headers, timeout: o.timeout, maxRedirects: 0, maxContentLength: 2 * 1024 * 1024 }),
+            tmdbGet: process.env.TMDB_API_KEY ? tmdbGetServer : null,
+            cacheGet: (k) => cacheManager.get('detail', k),
+            cacheSet: (k, v, ttl) => cacheManager.set('detail', k, v, ttl),
+            titleNames: titleIndex ? (b) => titleIndex.names(b, 30) : null,
+            detailOf: async (siteKey, id) => {
+                const site = allSites().find((s) => s.key === siteKey);
+                if (!site || (kazumi && kazumi.isKzSite(site))) return null;
+                const ck = `${site.key}_detail_${id}`, hit = cacheManager.get('detail', ck);
+                if (hit) return hit;
+                const { data } = await fetchWithProxyFallback(`${site.api}?ac=detail&ids=${encodeURIComponent(id)}`, { timeout: 8000 }, site.key);
+                const d = (data && data.list && data.list[0]) || null;
+                if (d) cacheManager.set('detail', ck, d, 3600);
+                return d;
+            },
+            log: (...a) => console.log('[Related]', ...a)
+        });
+    } catch (e) { console.warn('[Related] 模块加载失败,播放页没有相关推荐:', e.message); }
+}
+// ⭐ 海报上的豆瓣评分(见 lib/scores):只用资源站自带的分,不问豆瓣。没查过的后台慢慢查(1.2 秒一部),查到给大家共用。
+//    POST /api/scores { items: [[片名, 年份, 'movie'|'tv'], …最多 150] } → { s: [分 | 0, …] }。SCORES_DISABLE=1 关(搜索结果里的也没有)
+let scores = null;
+if (scoresLib) {
+    const SCORE_KEY = 'dbs:1:all';
+    scores = scoresLib.createScores({
+        sites: () => allSites().filter((s) => s && s.api && !(kazumi && kazumi.isKzSite(s)) && !(titleIndex && titleIndex.useFor(s))),
+        fetchList: async (s, name) => {
+            const { data } = await fetchWithProxyFallback(`${s.api}?ac=detail&wd=${encodeURIComponent(name)}`, { timeout: 8000, maxContentLength: 8 * 1024 * 1024, bg: true }, s.key);
+            if (!data || !Array.isArray(data.list)) throw new Error('不是数据');   // 拦截页 / 「暂不支持搜索」:当没问到
+            return data.list;
+        },
+        load: () => cacheManager.get('detail', SCORE_KEY),
+        save: (d) => cacheManager.set('detail', SCORE_KEY, d, 60 * 86400),
+        log: (...a) => console.log('[Scores]', ...a)
+    });
+}
+const scoresLimiter = rateLimit({ windowMs: 60 * 1000, max: 60, legacyHeaders: false, keyGenerator: (req) => ipKey(req), handler: (req, res) => res.status(429).set('Cache-Control', 'no-store').json({ s: [] }) });
+app.post('/api/scores', scoresLimiter, (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const raw = req.body && Array.isArray(req.body.items) ? req.body.items.slice(0, 150) : [];
+    const list = raw.map((a) => (Array.isArray(a) ? { name: String(a[0] || ''), year: String(a[1] || ''), type: String(a[2] || '') } : { name: '' }));
+    let s = [];
+    if (scores) { try { s = scores.get(list, ipKey(req)); } catch (e) { console.warn('[Scores]', e.message); } }
+    res.json({ s });
+});
+const relatedLimiter = rateLimit({ windowMs: 60 * 1000, max: 40, legacyHeaders: false, keyGenerator: (req) => ipKey(req), handler: (req, res) => res.status(429).set('Cache-Control', 'no-store').json({ from: '', items: [] }) });
+app.get('/api/related', relatedLimiter, async (req, res) => {
+    const name = typeof req.query.name === 'string' ? req.query.name : '';
+    let out = { from: '', items: [] };
+    const srcs = String(req.query.src || '').slice(0, 300).split(',').map((s) => s.split(':')).filter((a) => a.length === 2 && a[0] && /^[\w-]{1,40}$/.test(a[1])).slice(0, 3);
+    if (related && name.trim()) {
+        try { out = await related.find({ name, year: String(req.query.year || ''), kind: String(req.query.kind || ''), srcs }); } catch (e) { console.warn('[Related]', e.message); }
+    }
+    if (scores && out.from === 'douban') for (const it of out.items) scores.learn(it, it.score);   // 顺带拿到的真豆瓣分
+    res.set('Cache-Control', out.from === 'douban' ? 'public, max-age=21600' : 'no-store');
+    res.json(out);
+});
+
 // 远程站点配置(REMOTE_DB_URL):缓存 5 分钟内直接用,否则拉一次;拉到 → 写缓存并返回,拉不到 → null(调用方自己决定回退)。
 //   /api/sites 与收藏后台检查(lib/favorites 的 loadSites)共用:以前只有 /api/sites 会拉,重启后没人打开首页时
 //   getDB() 一直读本地模板,收藏检查把所有到期行当"站点已删除"推迟一天
@@ -2350,6 +3386,14 @@ async function loadRemoteDb() {
 }
 
 // 1. 获取站点列表
+// 🧾 只发前端要用的:站 key / 名字 + 广告分级档案。以前把整份 db.json(含每个资源站的 API 地址)发给任何人,前端从来没读过 api
+function sitesPublic(d) {
+    d = d || {};
+    return {
+        sites: (Array.isArray(d.sites) ? d.sites : []).filter(s => s && typeof s.key === 'string').map(s => ({ key: s.key, name: s.name })),
+        profiles: d.profiles, profiles_version: d.profiles_version
+    };
+}
 app.get('/api/sites', async (req, res) => {
     // 尝试从远程加载
     let sitesData = REMOTE_DB_URL ? await loadRemoteDb() : null;
@@ -2359,7 +3403,7 @@ app.get('/api/sites', async (req, res) => {
         sitesData = JSON.parse(fs.readFileSync(DATA_FILE));
     }
 
-    res.json(withSiteProfiles(sitesData));
+    res.json(sitesPublic(withSiteProfiles(sitesData)));
 });
 
 // 服务器端测速兜底：客户端直连+代理都失败时(混合内容/CORS)由服务器测资源站 API 延迟。
@@ -2506,6 +3550,8 @@ const danmakuAltTitle = new Map();    // 实例||norm(剧名) -> { alt, expiry }
 const danmakuUrlMode = new Map();    // danmu_api 实例 -> 发现它不认 comment?url=(老版本,只能按 id)的时间
 const DANMAKU_MISS_TTL = 90 * 1000; // 空结果只缓存 90s：弹幕空多为 danmu_api 被上游(iqiyi)限流的瞬时失败，短缓存让下次很快重试成功(成功后再长缓存)
 const DANMAKU_LOWCONF_TTL = 10 * 60 * 1000;
+// ⏳ 弹幕端点前台最多等多久(到点回 pending,见 /api/danmaku/v3/);后台抓取不受它限制。DANMAKU_FG_WAIT_MS 只是给回归测试调小用的
+const DANMAKU_FG_WAIT = Number(process.env.DANMAKU_FG_WAIT_MS) > 0 ? Number(process.env.DANMAKU_FG_WAIT_MS) : 45000;
 const DANMAKU_CACHE_MAX = 1000;
 // 🗄️ 高贴合非空弹幕的服务器长缓存(见 lib/danmaku-store):SQLite 持久(gzip)+ 内存热层,7 天新鲜、过期先回旧的再后台重抓,
 //    同一集并发只打一次 danmu_api。热剧大家都在看的那几集,一周最多回源一次,重启也不丢。
@@ -2818,6 +3864,8 @@ function danmakuAirDated(title, ep, hints) {
     return !!danmakuAirDateTarget(ep, py);
 }
 const danmakuVetoed = () => Object.assign([], { _veto: true });
+// 这一次没取到是因为出错 / 超时(不是真没有):端点据此告诉前端"弹幕源没响应",而不是"本集暂无弹幕"
+const danmakuFailed = () => Object.assign([], { _fail: true });
 // 候选里这部剧的腾讯 cid:优先腾讯自己的候选(from tencent),否则取各候选腾讯地址里最常见的
 function danmakuPoolQqCid(pool) {
     const cnt = new Map();
@@ -3205,21 +4253,24 @@ function danmakuHintKind(hints) {
     if (hints && hints.kind) return hints.kind === 'amovie' ? 'movie' : hints.kind;
     return danmakuKindOfOurs(hints && hints.type, hints && hints.eps);
 }
-// 弹幕请求 id 解析(两后端共用,纯函数):剧名|集名|版本[|k:类型|t:资源站分类|y:年份|n:集数|d:我方视频时长秒]。只认这几个前缀,其它段忽略。
+// 弹幕请求 id 解析(两后端共用,纯函数):剧名|集名|版本[|k:类型|t:资源站分类|y:年份|n:集数|d:我方视频时长秒|c:用户挑的候选]。只认这几个前缀,其它段忽略。
 //   缓存键只带真正影响匹配的部分(类型 + 年份):同名的综艺与电影、不同年份的翻拍各自缓存;集数会随更新变,不进键。
+//   c:(「弹幕不对?换一个」,见 danmakuCandId / danmakuForcedPool):键末尾单独带上 —— 用户挑的那一份和自动匹配的各存各的,谁也不覆盖谁;
+//   不带 c: 的键与以前一字不差。
 function danmakuParseId(id) {
     const hints = {};
     let title = '', ep = '';
     try {
         const parts = String(id || '').split('|'); title = (parts[0] || '').trim(); ep = (parts[1] || '').trim();
         for (const p of parts.slice(2)) {
-            const m = String(p).match(/^([ktynd]):(.{1,40})$/);
+            const m = String(p).match(/^([ktyndc]):(.{1,40})$/);
             if (!m) continue;
             if (m[1] === 't') hints.type = m[2].trim();
             else if (m[1] === 'k' && /^(tv|anime|movie|amovie|variety|short|series)$/.test(m[2])) hints.kind = m[2];
             else if (m[1] === 'y' && /^(19|20)\d{2}$/.test(m[2])) hints.year = Number(m[2]);
             else if (m[1] === 'n' && /^\d{1,5}$/.test(m[2])) hints.eps = Number(m[2]);
             else if (m[1] === 'd' && /^\d{2,5}$/.test(m[2]) && +m[2] >= 30) hints.dur = Number(m[2]);   // 我方视频时长(秒),见 danmakuAirDatePick
+            else if (m[1] === 'c' && /^[a-z0-9]{4,12}$/.test(m[2])) hints.cand = m[2];   // 用户挑的候选编号,见 danmakuForcedPool
         }
     } catch (e) { }
     const k = hints.kind || danmakuKindOfOurs(hints.type, hints.eps);
@@ -3228,8 +4279,92 @@ function danmakuParseId(id) {
     const yearM = title.match(/(?:19|20)\d{2}/);
     const py = yearM ? yearM[0] : (hints.year ? String(hints.year) : '');
     const qd = hints.dur && danmakuAirDateTarget(ep, py) ? '|qd' + Math.round(Math.log(hints.dur) / Math.log(1.04)) : '';
-    const cacheKey = title + '|' + ep + (k ? '|k:' + k : '') + (hints.year ? '|y:' + hints.year : '') + qd;
+    const cacheKey = title + '|' + ep + (k ? '|k:' + k : '') + (hints.year ? '|y:' + hints.year : '') + qd + (hints.cand ? '|c:' + hints.cand : '');
     return { title, ep, hints, cacheKey };
+}
+// 🏷️ 这一集弹幕的平台来源(两后端共用,纯函数):前端只对芒果(imgo)做按集自动校正 —— 芒果弹幕的时间轴和多数线路过 Worker 后一致,腾讯等不一致
+//   (见 index.html <dg-dm-auto-core>)。集条目形如 { episodeTitle:'【imgo】 第1集', url:'https://www.mgtv.com/…' }。
+//   取弹幕用的是地址,所以先认地址、再认标签;两边说的不是一个平台(合并源之类)一律当不确定('')。标签要在集名最前面,片名里的 【】 不算。
+const DANMAKU_SRC_HOSTS = [[/(^|\.)mgtv\.com$/, 'imgo'], [/(^|\.)qq\.com$/, 'qq'], [/(^|\.)iqiyi\.com$/, 'qiyi'], [/(^|\.)youku\.com$/, 'youku'], [/(^|\.)(bilibili\.com|b23\.tv)$/, 'bilibili'], [/(^|\.)miguvideo\.com$/, 'migu'], [/(^|\.)sohu\.com$/, 'sohu'], [/(^|\.)le\.com$/, 'leshi'], [/(^|\.)ixigua\.com$/, 'xigua']];
+function danmakuSourceOf(episode) {
+    const e = episode || {};
+    const m = String(e.episodeTitle || '').match(/^\s*【([a-z0-9_]{1,16})】/i);
+    const tag = m ? m[1].toLowerCase() : '';
+    let host = '';
+    try { host = new URL(String(e.url || '')).hostname.toLowerCase(); } catch (err) { }
+    const hit = host ? DANMAKU_SRC_HOSTS.find(x => x[0].test(host)) : null;
+    const byHost = hit ? hit[1] : '';
+    if (byHost && tag && !tag.startsWith(byHost)) return '';
+    return byHost || tag;
+}
+// 🔁 「弹幕不对?换一个」(两后端共用,纯函数;回归 scripts/danmaku-pick-test.mjs):自动匹配挑错了(同名不同年、第二季配成第一季、综艺特别篇…),
+//   用户在弹幕设置里从候选列表(/api/danmaku/cands,见 danmakuCandList)挑一部,前端把 |c:<编号> 加进弹幕 id,之后这部剧各集都用它。
+//   编号 = 去掉" from 来源"后的 animeTitle 的哈希:各个 danmu_api 实例、不同时间搜出来的同一部都是同一个号;
+//   同一部在几个来源各有一条(from 360 / from tencent)算一个,取弹幕时按平台依次试(和自动匹配的多平台回退一样)。
+function danmakuCandId(a) {
+    const s = String((a && a.animeTitle) || '').replace(/\s*from\s+[a-z0-9_]+\s*$/i, '').replace(/\s+/g, ' ').trim().toLowerCase();   // 真实格式"片名(2023)【电视剧】from 360","from"前常没有空格
+    if (!s) return '';
+    let h = 0x811c9dc5;
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+    return h.toString(36).padStart(7, '0');
+}
+const DANMAKU_PICK_PLAT = { iqiyi: 0, qq: 1, tencent: 1, youku: 2, bilibili: 3, mango: 4, imgo: 4, '360': 5, migu: 9 };
+// 用户挑了候选(c:):只用这一部(它在各来源的那几条,按平台弹幕量排),不再按名字 / 类型 / 年份 / 季号排除 —— 用户看过、认定就是它。
+//   bestTier 记 1(高贴合):这份弹幕的缓存键只属于这个选择(见 danmakuParseId),长存也碰不到自动匹配那份。搜出来的里面没有这一部 → 空池(这次没有弹幕)
+function danmakuForcedPool(animes, cand) {
+    const platOf = a => { const m = String((a && a.animeTitle) || '').match(/from\s+([a-z0-9]+)/i); return m ? m[1].toLowerCase() : ''; };
+    const pool = (animes || []).filter(a => a && Array.isArray(a.episodes) && a.episodes.length && danmakuCandId(a) === cand)
+        .sort((a, b) => (DANMAKU_PICK_PLAT[platOf(a)] ?? 6) - (DANMAKU_PICK_PLAT[platOf(b)] ?? 6));
+    return pool.length ? { pool, bestTier: 1, why: 'forced c:' + cand } : { pool, bestTier: 9, why: 'forced c:' + cand + ' 不在搜索结果里' };
+}
+// 候选列表:先是自动匹配用的那一档(按它的顺序),再是其余搜到的(名字越像、年份越近越靠前);同一部合成一条,最多 20 条。
+//   auto = 自动匹配多半用的是哪一部(和 fetchDanmakuFromInstance 同序:日期式综艺按腾讯认集时是带那个腾讯地址的候选,
+//   否则池子前 3 个里第一个配得上这一集的)。只是估计(没算瞬时失败、福盈 / danmu_api 取到空),前端拿它标「自动」
+function danmakuCandList(animes, title, ep, hints) {
+    hints = hints || {};
+    const byTitle = new Map();   // 几个实例搜回来的同一条只留一份(集数多的)
+    for (const a of animes || []) {
+        if (!a || !a.animeTitle || !Array.isArray(a.episodes) || !a.episodes.length) continue;
+        const o = byTitle.get(a.animeTitle);
+        if (!o || a.episodes.length > o.episodes.length) byTitle.set(a.animeTitle, a);
+    }
+    const all = [...byTitle.values()];
+    const { pool } = danmakuRankCandidates(all, title, hints);
+    const yearM = String(title || '').match(/(?:19|20)\d{2}/);
+    const preferYear = yearM ? yearM[0] : (Number(hints.year) > 1900 ? String(Number(hints.year)) : null);
+    let autoA = null;
+    if (Number(hints.dur) > 0 && danmakuAirDateTarget(ep, preferYear)) {
+        const cid = danmakuPoolQqCid(pool);
+        if (cid) autoA = pool.find(a => a.episodes.some(e => { const v = danmakuQqVid(e && e.url); return !!v && v.cid === cid; })) || null;
+    }
+    if (!autoA) autoA = pool.slice(0, 3).find(a => pickDanmakuEpisode(a.episodes, ep, preferYear)) || null;
+    const strip = s => String(s || '').replace(/\s*from\s+[a-z0-9_]+\s*$/i, '');
+    const nrm = s => String(s || '').replace(/[\s·•・.。,，、:：;；!！?？'"‘’“”「」『』《》〈〉<>\-—–_~～/\\|]/g, '').toLowerCase();
+    const coreOf = s => nrm(strip(s).split(/[(（【\[]/)[0]);
+    const ct = coreOf(title);
+    const ourYear = (yearM ? Number(yearM[0]) : 0) || (Number(hints.year) > 1900 ? Number(hints.year) : 0);
+    const yearOf = a => { const m = String(a.animeTitle).match(/[(（]((?:19|20)\d{2})[)）]/); return m ? Number(m[1]) : 0; };
+    const near = a => { const c = coreOf(a.animeTitle); return c === ct ? 0 : (c && ct && (c.includes(ct) || ct.includes(c))) ? 1 : 2; };
+    const yd = a => { const y = yearOf(a); return (ourYear && y) ? Math.abs(y - ourYear) : 50; };
+    const inPool = new Set(pool);
+    const rest = all.filter(a => !inPool.has(a)).map((a, i) => ({ a, i }))
+        .sort((x, y) => (near(x.a) - near(y.a)) || (yd(x.a) - yd(y.a)) || (x.i - y.i)).map(x => x.a);
+    const list = [], at = new Map();
+    for (const a of pool.concat(rest)) {
+        const id = danmakuCandId(a);
+        if (!id) continue;
+        const plat = danmakuSourceOf(a.episodes[0]) || (String(a.animeTitle).match(/from\s+([a-z0-9_]+)\s*$/i) || [])[1] || '';
+        const had = at.get(id);
+        if (had) { if (plat && !had.plats.includes(plat.toLowerCase())) had.plats.push(plat.toLowerCase()); had.eps = Math.max(had.eps, a.episodes.length); continue; }
+        if (list.length >= 20) continue;
+        const s = strip(a.animeTitle).trim(), y = yearOf(a);
+        const cat = (s.match(/【([^】]{1,10})】\s*$/) || [])[1] || '';
+        const name = s.replace(/【[^】]*】\s*$/, '').replace(/\s*[(（](?:19|20)\d{2}[)）]\s*/, ' ').trim() || s;
+        const e = { id, name: name.slice(0, 60), year: y ? String(y) : '', cat, eps: a.episodes.length, plats: plat ? [plat.toLowerCase()] : [] };
+        at.set(id, e);
+        list.push(e);
+    }
+    return { list, auto: autoA ? danmakuCandId(autoA) : '' };
 }
 // ⛔ 以下联网(非纯函数),scripts/danmaku-match-test.mjs 抽取的纯函数区到此为止
 // 腾讯选集接口一页。同一页全站共享:并发只打一次、固定 5s 超时(不随调用方剩余时间缩短,慢页照样落进缓存给后来的人用)。
@@ -3354,8 +4489,8 @@ async function danmakuQqDay(cid, target, deadline) {
     if (status !== 'failed' && ![...day.values()].some(it => !it.trailer) && newestReal && target > newestReal && days(newestReal, target) <= 14) status = await crawl(180000);
     return { status, items: [...day.values()], pages };
 }
-// 从【一个 danmu_api 实例】取某剧某集弹幕：搜索 → 同剧多平台(iqiyi/360/...)回退 → 返回 DPlayer 数组(空=该实例没取到)
-async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
+// 在【一个 danmu_api 实例】上按剧名搜候选(取弹幕和「弹幕不对?换一个」的候选列表共用):首个搜索出错照旧抛出,搜不到换季号写法再搜
+async function danmakuSearch(base, token, title) {
     base = String(base).replace(/\/$/, '');
     const prefix = token ? `/${encodeURIComponent(token)}` : '';
     const nt = String(title || '').replace(/\s+/g, '').toLowerCase();
@@ -3400,10 +4535,19 @@ async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
             danmakuSearchCache.set(skey, { animes, expiry: Date.now() + DANMAKU_SEARCH_TTL });
         }
     }
+    return animes;
+}
+// 从【一个 danmu_api 实例】取某剧某集弹幕：搜索 → 同剧多平台(iqiyi/360/...)回退 → 返回 DPlayer 数组(空=该实例没取到)
+async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
+    base = String(base).replace(/\/$/, '');
+    const prefix = token ? `/${encodeURIComponent(token)}` : '';
+    const nt = String(title || '').replace(/\s+/g, '').toLowerCase();
+    const animes = await danmakuSearch(base, token, title);
     const singleInstance = /^(1|true|yes|on)$/i.test(String(process.env.DANMU_API_SINGLE_INSTANCE || '').trim());
     if (!singleInstance && animes.some(a => (a.episodes || []).length) && !animes.some(a => (a.episodes || []).some(e => e && e.url !== undefined))) danmakuWarnNoUrl(base);
-    // 🏅 候选排序见 danmakuRankCandidates(分档 + 类型 + 年份 + 季号 + 平台)
-    const { pool, bestTier, why } = danmakuRankCandidates(animes, title, hints);
+    // 🏅 候选排序见 danmakuRankCandidates(分档 + 类型 + 年份 + 季号 + 平台);用户挑了候选(c:)就只用那一部(见 danmakuForcedPool)
+    const forced = !!(hints && hints.cand);
+    const { pool, bestTier, why } = forced ? danmakuForcedPool(animes, hints.cand) : danmakuRankCandidates(animes, title, hints);
     if (!pool.length) { console.log(`[弹幕诊断] "${title}" @${base}: ${animes.length} 个候选里没有可用的(${why})`); return []; }
     const platOf = s => { const m = String(s || '').match(/from\s+([a-z0-9]+)/i); return m ? m[1].toLowerCase() : ''; };
     const yearM = String(title).match(/(?:19|20)\d{2}/);
@@ -3412,6 +4556,7 @@ async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
     // 📅 腾讯综艺 + 日期式集名 + 前端给了时长:以腾讯为准(见 danmakuAirDatePick)。腾讯说不清(没有/不止一条对得上/没抓全/连不上)就没有,
     //   并告诉赛跑别的实例别按旧规则猜(_veto,见 danmakuRaceVerdict;对抗审查:aiyifan/360 这样猜,同一天几条里常挑错)。
     //   这个实例的候选里没有腾讯地址时,用别的实例认出过的 cid(danmakuQqCidMemo)。
+    //   用户挑的候选(forced):只认它自己的腾讯地址;别的实例记下的 cid 是自动匹配认的那部,不读也不写(否则用户的选择会被换回去 / 带偏自动匹配)
     const ourDur = (hints && Number(hints.dur)) || 0;
     const airTarget = ourDur > 0 ? danmakuAirDateTarget(ep, preferYear) : '';
     const urlUnsupported = () => { const t = danmakuUrlMode.get(base); return !!t && Date.now() - t < 3600e3; };
@@ -3419,7 +4564,8 @@ async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
     if (airTarget && !urlUnsupported()) {
         cid = danmakuPoolQqCid(pool);
         const mk = nt + '|' + (preferYear || '');
-        if (cid) {
+        if (forced) { /* 只用候选自己的 cid */ }
+        else if (cid) {
             if (danmakuQqCidMemo.size >= 500) { const k = danmakuQqCidMemo.keys().next().value; if (k !== undefined) danmakuQqCidMemo.delete(k); }
             danmakuQqCidMemo.set(mk, { cid, expiry: Date.now() + 24 * 3600e3 });
         } else { const m = danmakuQqCidMemo.get(mk); if (m && m.expiry > Date.now()) cid = m.cid; }
@@ -3440,6 +4586,7 @@ async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
             if (!d.length) return danmakuVetoed();
             d._tier = Math.min(bestTier, 1);
             d._oracle = true;
+            d._src = danmakuSourceOf({ url });
             return d;
         } catch (e) {
             const st = e.response && e.response.status;
@@ -3451,7 +4598,14 @@ async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
     // 前面的候选取弹幕【瞬时失败】(超时/限流/5xx)后由后面的候选顶上:多半是弹幕少得多的别的平台(实测腾讯 4 万条超时 → aiyifan 309 条),
     //   照常长缓存 7 天就一直是那几百条 → 这种结果降为低置信(只短缓存),过会儿重抓能拿到正主的
     let transient = false;
+    // ⏱️ 取弹幕的超时:优酷弹幕是 danmu_api 现抓的(一集分好几段翻页,它自己不缓存),实测《嫁金钗》一集 1.8 万条单抓 19~23 秒、
+    //    两个实例同时抓同一集 32~33 秒、同时抓几集 21~38 秒。旧的一律 12 秒 → 每次都超时拿到空,空的又不进缓存,这部剧哪一集都没弹幕(2026-11 用户反馈)。
+    //    VPS 一次最多等 55 秒,这个实例的几个候选合起来 60 秒封顶;前端不干等:端点到点先回"还在加载",抓完存进缓存,前端过两秒再要。
+    //    Vercel 函数 10 秒封顶,照旧 12 秒。
+    const cEnd = Date.now() + 60000;
+    const cWait = () => process.env.VERCEL ? 12000 : Math.min(55000, cEnd - Date.now());
     for (let tries = 0; tries < pool.length && tries < 3; tries++) {
+        if (cWait() < 5000) { transient = true; break; }
         const episode = pickDanmakuEpisode(pool[tries].episodes, ep, preferYear);
         if (!episode || (!episode.episodeId && !episode.url)) continue;
         const _c0 = Date.now();
@@ -3467,7 +4621,7 @@ async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
         // "这个 danmu_api 不认 ?url="的时间见上面 urlUnsupported;1 小时后再试一次(站长升级了 danmu_api 不用重启本站)
         if (url && !urlUnsupported()) {
             try {
-                const cr = await axios.get(`${base}${prefix}/api/v2/comment`, { params: { url, chConvert: '0', format: 'json' }, timeout: 12000 });
+                const cr = await axios.get(`${base}${prefix}/api/v2/comment`, { params: { url, chConvert: '0', format: 'json' }, timeout: cWait() });
                 if (!cr.data || !Array.isArray(cr.data.comments)) throw new Error('bad body');
                 d = dandanToDplayer(cr.data.comments);
                 via = 'url';
@@ -3479,7 +4633,7 @@ async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
                 const body = e.response && e.response.data;
                 if (st === 404 || (st === 400 && /missing|commentid|url/i.test(JSON.stringify(body || '')))) danmakuUrlMode.set(base, Date.now());
                 if (st === 429) danmakuWarnRateLimited(base);
-                console.warn(`[弹幕诊断] comment?url 失败: ${e.code || ''} ${st ? 'HTTP' + st : e.message} (${Date.now() - _c0}ms)`);
+                console.warn(`[弹幕诊断] comment?url(${platOf(pool[tries].animeTitle) || '?'}) 失败: ${e.code || ''} ${st ? 'HTTP' + st : e.message} (${Date.now() - _c0}ms)`);
                 if (!urlUnsupported()) { transient = true; continue; }
             }
         }
@@ -3488,7 +4642,7 @@ async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
         const idAllowed = urlUnsupported() || (!url && singleInstance);
         if (d === null && episode.episodeId && idAllowed) {
             try {
-                const cr = await axios.get(`${base}${prefix}/api/v2/comment/${episode.episodeId}`, { params: { withRelated: 'true', chConvert: '0' }, timeout: 12000 });
+                const cr = await axios.get(`${base}${prefix}/api/v2/comment/${episode.episodeId}`, { params: { withRelated: 'true', chConvert: '0' }, timeout: cWait() });
                 d = dandanToDplayer((cr.data && cr.data.comments) || []);
                 via = 'id';
             } catch (e) {
@@ -3500,9 +4654,10 @@ async function fetchDanmakuFromInstance(base, token, title, ep, hints) {
         if (d === null) continue;
         console.log(`[弹幕诊断] comment(${via}) ${via === 'url' ? url : episode.episodeId} (${platOf(pool[tries].animeTitle) || '?'}) 《${pool[tries].animeTitle}》 ${why} → ${d.length} 条 (${Date.now() - _c0}ms)`);
         // _tier 供端点分级缓存:包含档、以及按 id 取到的(可能串到别的剧)都不给长缓存、不进持久层
-        if (d.length) { d._tier = (via === 'url' && !transient) ? bestTier : Math.max(bestTier, 2); if (via === 'id') d._viaId = true; return d; }
+        // _src:实际取到这份弹幕的候选的平台(前面的候选失败、后面顶上时也跟着变);按 id 取的可能串到别的剧,不算数
+        if (d.length) { d._tier = (via === 'url' && !transient) ? bestTier : Math.max(bestTier, 2); if (via === 'id') d._viaId = true; else d._src = danmakuSourceOf(episode); return d; }
     }
-    return [];
+    return transient ? danmakuFailed() : [];
 }
 app.get('/api/danmaku/v3/', async (req, res) => {
     const empty = { code: 0, version: 3, data: [], msg: '' };
@@ -3526,33 +4681,43 @@ app.get('/api/danmaku/v3/', async (req, res) => {
     //    重抓拿到空/低置信不覆盖旧的(上游瞬时空不能冲掉好弹幕),一小时内不再重试这一集。
     const hit = danmakuStore.get(storeKey);
     if (hit) {
-        if (!hit.fresh && danmakuStore.refreshAllowed(storeKey) && danmakuBudgetOk()) {
+        // 🏷️ 老条目(加来源字段之前存的,没有 src):弹幕照常回,前端按未知来源、不校正。不作废,只是把下一次后台重抓提前,抓到才替换,抓不到还用旧的;
+        //    这期间只给 10 分钟缓存头,免得 CDN / 浏览器把"没来源"的版本再钉 7 天。提前重抓限速,不挤占前台回源配额(见 danmakuUpgradeOk)
+        const upgrade = hit.fresh && !hit.hasSrc;
+        if ((!hit.fresh || upgrade) && danmakuStore.refreshAllowed(storeKey) && (!upgrade || danmakuUpgradeOk()) && danmakuBudgetOk()) {
             danmakuStore.once('bg|' + storeKey, async () => {
                 const r = await fetchDanmakuFresh(title, ep, hints);
-                if (r.data.length && !r.lowConf && !r.viaId) danmakuStore.put(storeKey, r.data);
+                if (r.data.length && !r.lowConf && !r.viaId) danmakuStore.put(storeKey, r.data, r.src);
                 else danmakuStore.refreshFailed(storeKey);
             }).catch(() => danmakuStore.refreshFailed(storeKey));
         }
-        res.set('Cache-Control', LONG_CACHE);
+        res.set('Cache-Control', hit.hasSrc ? LONG_CACHE : 'public, max-age=600, s-maxage=600');
         return res.type('application/json').send(hit.json);
     }
     // ② 空 / 低置信结果的短期内存缓存(不落盘):低置信只给 CDN 10 分钟,空的 no-store
+    //    空结果带上原因(why),前端据此提示:fail = 弹幕源出错 / 超时,busy = 本站回源配额用完;没有 why = 真没有(没配上 / 平台没弹幕)
     const cached = danmakuCache.get(cacheKey);
     if (cached && cached.expiry > Date.now()) {
         if (cached.data.length && !cached.viaId) res.set('Cache-Control', 'public, max-age=600, s-maxage=600');
-        return res.json({ code: 0, version: 3, data: cached.data, msg: '' });
+        return res.json(Object.assign({ code: 0, version: 3, src: cached.src || '', data: cached.data, msg: '' }, cached.fail && !cached.data.length ? { why: 'fail' } : {}));
     }
-    if (!danmakuBudgetOk()) return res.json(empty);
+    if (!danmakuBudgetOk()) return res.json(Object.assign({}, empty, { why: 'busy' }));
 
     try {
         // ③ 回源:同一集同时只打一次 danmu_api(热剧新集刚出,几十人同时点开也只抓一次)
-        const out = await danmakuStore.once(storeKey, async () => {
+        const job = danmakuStore.once(storeKey, async () => {
             const r = await fetchDanmakuFresh(title, ep, hints);
-            if (r.data.length && !r.lowConf && !r.viaId) return { json: danmakuStore.put(storeKey, r.data), long: true };
+            if (r.data.length && !r.lowConf && !r.viaId) return { json: danmakuStore.put(storeKey, r.data, r.src), long: true };
             if (danmakuCache.size >= DANMAKU_CACHE_MAX) { const k = danmakuCache.keys().next().value; if (k !== undefined) danmakuCache.delete(k); }
-            danmakuCache.set(cacheKey, { data: r.data, lowConf: r.lowConf, viaId: r.viaId, expiry: Date.now() + (r.data.length && !r.viaId ? DANMAKU_LOWCONF_TTL : DANMAKU_MISS_TTL) });
-            return { json: danmakuStore.toJson(r.data), long: false, n: r.viaId ? 0 : r.data.length };
+            danmakuCache.set(cacheKey, { data: r.data, lowConf: r.lowConf, viaId: r.viaId, src: r.src, fail: r.fail, expiry: Date.now() + (r.data.length && !r.viaId ? DANMAKU_LOWCONF_TTL : DANMAKU_MISS_TTL) });
+            return { json: r.fail ? JSON.stringify(Object.assign({}, empty, { src: '', why: 'fail' })) : danmakuStore.toJson(r.data, r.src), long: false, n: r.viaId ? 0 : r.data.length };
         });
+        // ⏳ 慢平台(优酷一集现抓 20~40 秒)前台最多等 DANMAKU_FG_WAIT:到点先回"还在加载"(pending,no-store),抓取在后台照常跑完、存进缓存;
+        //    前端见 pending 两秒后再要 —— 同一集正在抓的会合并进这一次(danmakuStore.once),不重复回源
+        let fgTimer = null;
+        const out = await Promise.race([job, new Promise(r => { fgTimer = setTimeout(() => r(null), DANMAKU_FG_WAIT); })]);
+        clearTimeout(fgTimer);
+        if (!out) return res.json(Object.assign({}, empty, { pending: 1 }));
         if (out.long) res.set('Cache-Control', LONG_CACHE);
         else if (out.n) res.set('Cache-Control', 'public, max-age=600, s-maxage=600');
         return res.type('application/json').send(out.json);
@@ -3574,11 +4739,12 @@ async function fetchDanmakuFresh(title, ep, hints) {
     const dated = danmakuAirDated(title, ep, hints);
     const raceInstances = () => new Promise(resolve => {
         if (!instances.length) return resolve([]);
-        let pending = instances.length, held = null, timer = null, done = false, veto = false;
+        let pending = instances.length, held = null, timer = null, done = false, veto = false, fail = false;
         const finish = v => { if (done) return; done = true; if (timer) clearTimeout(timer); resolve(v); };
         for (const inst of instances) {
             fetchDanmakuFromInstance(inst.base, inst.token, title, ep, hints)
                 .then(d => {
+                    if (d && d._fail) fail = true;
                     const v = danmakuRaceVerdict(d, dated);
                     if (v === 'veto') veto = true;
                     else if (v === 'finish') finish(d);
@@ -3589,32 +4755,71 @@ async function fetchDanmakuFresh(title, ep, hints) {
                     }
                     else if (v === 'hold' && !held) { held = d; timer = setTimeout(() => finish(held), 1500); }
                 })
-                .catch(() => { })
-                .finally(() => { if (--pending === 0) finish(veto ? danmakuVetoed() : (held || [])); });
+                .catch(() => { fail = true; })
+                .finally(() => { if (--pending === 0) finish(veto ? danmakuVetoed() : (held || (fail ? danmakuFailed() : []))); });
         }
     });
-    // ⏱️ 总时限:单轮最多 40s(慢实例 3 个候选 × 12s + 搜索),超时按"这次没取到"处理——同一集的并发观众都在等这一次
-    const deadline = (p, ms) => new Promise(resolve => { const t = setTimeout(() => resolve([]), ms); p.then(v => { clearTimeout(t); resolve(v); }); });
-    let data = await deadline(raceInstances(), 40000);
+    // ⏱️ 总时限:单轮最多 85s(搜索 20s + 每个实例取弹幕合计 60s),超时按"这次没取到(出错)"处理。前台不等这么久(见端点 DANMAKU_FG_WAIT),
+    //    这里只给后台抓取兜底
+    const deadline = (p, ms) => new Promise(resolve => { const t = setTimeout(() => resolve(danmakuFailed()), ms); p.then(v => { clearTimeout(t); resolve(v); }); });
+    const t0 = Date.now();
+    let data = await deadline(raceInstances(), 85000);
     // 全空 → 多为上游(iqiyi)限流的瞬时空(实测同集隔几秒重试即满)：等 3s 再赛一轮。
     //   (搜索级空快照已不再缓存,这轮重试会真正重新搜索。)
     //   超出集数时 pickDanmakuEpisode 返回 null → 各实例本就返回空、这里也取不到，保持空。
-    if (!data.length && !data._veto && instances.length) {
+    //   只在第一轮【很快】就空了时重试:第一轮是超时 / 慢平台没抓完的,马上再抓一遍一样慢,白占上游(旧版《嫁金钗》两轮各超时一次)
+    if (!data.length && !data._veto && instances.length && Date.now() - t0 < 15000) {
         await new Promise(r => setTimeout(r, 3000));
-        data = await deadline(raceInstances(), 40000);
+        data = await deadline(raceInstances(), 85000);
     }
+    const fail = !data.length && !!data._fail;
     // 包含档(杂牌名字沾边)结果置信低:服务器只缓存 10 分钟、CDN/浏览器只给 10 分钟——错了也只错一阵,
     // 不再被 7 天 LONG_CACHE 固化(对抗审查实锤:史莱姆事故的错弹幕曾三层缓存一周)。
     const lowConf = !!(data && data.length && (data._tier ?? 9) >= 2);
     const viaId = !!(data && data._viaId);   // 按 id 取的(多实例上可能是别的剧):端点一律 no-store、只在内存放 90 秒
+    // 🏷️ 平台来源:要在下面采样(换数组)之前读;低置信 / 按 id 的可能根本不是这部剧,来源不作数
+    const src = (data && data.length && !lowConf && !viaId) ? String(data._src || '') : '';
     // 上游不保证按时间排序：先按时间[0]升序，确保下面"按索引均匀采样"=="按时间均匀采样"(后半段不丢)
     data.sort((a, b) => a[0] - b[0]);
     // 热门剧单集可达 1.5w+ 条(payload~1.5MB)：按时间均匀采样到上限，控制体积与前端渲染压力
     if (data.length > DANMAKU_MAX) { const step = data.length / DANMAKU_MAX, s = []; for (let i = 0; i < DANMAKU_MAX; i++) s.push(data[Math.floor(i * step)]); data = s; }
-    return { data, lowConf, viaId };
+    return { data, lowConf, viaId, src, fail };
+}
+// 🏷️ 老条目补来源的提前重抓:每分钟最多 30 集。全站回源配额(danmakuBudgetOk,300 次/分钟)用完前台新集会直接拿到空弹幕,发版后第一波不能把它吃光
+let danmakuUpgWinStart = 0, danmakuUpgWinCount = 0;
+function danmakuUpgradeOk() {
+    const now = Date.now();
+    if (now - danmakuUpgWinStart > 60000) { danmakuUpgWinStart = now; danmakuUpgWinCount = 0; }
+    if (danmakuUpgWinCount >= 30) return false;
+    danmakuUpgWinCount++;
+    return true;
 }
 // 借来的弹幕只读：DPlayer 发送弹幕会 POST 到此，直接成功返回不持久化(避免报错)
 app.post('/api/danmaku/v3/', (req, res) => res.json({ code: 0, msg: '' }));
+// 🔁 「弹幕不对?换一个」的候选列表:GET /api/danmaku/cands?id=<和弹幕请求同一个 id,不带 c:>
+//   → { code:0, list:[{ id, name, year, cat, eps, plats }], auto:'<自动匹配多半用的那部>' }(见 danmakuCandList)。
+//   前端挑中后把 |c:<id> 加进弹幕 id(见 danmakuParseId / danmakuForcedPool):地址和缓存键都换一个,不碰自动匹配的那份。
+//   占回源配额;搜索结果各实例缓存 3 分钟(同剧各集、取弹幕共用)。no-store(在 /api/danmaku/ 下,Service Worker 也不碰)
+app.get('/api/danmaku/cands', async (req, res) => {
+    const none = { code: 0, list: [], auto: '' };
+    res.set('Cache-Control', 'no-store');
+    if (!process.env.DANMU_API_URL) return res.json(none);
+    const { title, ep, hints } = danmakuParseId(req.query.id);
+    if (!title) return res.json(none);
+    if (!danmakuBudgetOk(req)) return res.json(Object.assign({}, none, { why: 'busy' }));
+    try {
+        const bases = String(process.env.DANMU_API_URL || '').split(',').map(s => s.trim()).filter(Boolean);
+        const tokens = String(process.env.DANMU_API_TOKEN || '').split(',').map(s => s.trim());
+        const cap = p => Promise.race([p, new Promise(r => setTimeout(() => r(null), process.env.VERCEL ? 8000 : 25000))]);
+        const lists = await Promise.all(bases.map((b, i) => cap(danmakuSearch(b, tokens.length > 1 ? (tokens[i] || '') : (tokens[0] || ''), title).catch(() => null))));
+        const animes = [].concat(...lists.filter(Boolean));
+        if (!animes.length && lists.some(l => !l)) return res.json(Object.assign({}, none, { why: 'fail' }));
+        return res.json(Object.assign({ code: 0 }, danmakuCandList(animes, title, ep, hints)));
+    } catch (e) {
+        console.error('[弹幕] 候选列表失败:', e.message);
+        return res.json(Object.assign({}, none, { why: 'fail' }));
+    }
+});
 
 // 2. 搜索 API - SSE 流式版本 (GET, 用于实时搜索)
 // 支持智能多关键词搜索：自动生成关键词变体提高搜索命中率
@@ -3628,7 +4833,8 @@ app.get('/api/search', async (req, res) => {
         return res.status(400).json({ error: 'Missing keyword' });
     }
 
-    const sites = allSites();
+    // 🔍 没登录:只搜一部分站、不扩词不翻译不纠错(见 searchSitesFor)
+    const { sites, lite, total: siteTotal } = searchSitesFor(req, allSites());
 
     if (!stream) {
         // 非流式模式：返回聚合的 JSON 结果（用于 refreshEpisodes 查找 vod_id）
@@ -3636,6 +4842,7 @@ app.get('/api/search', async (req, res) => {
         const targetSites = siteKey ? sites.filter(s => s.key === siteKey) : sites;
 
         const allResults = [];
+        const relK = relevance ? relevance.keywords(keyword, (smartSearch && !lite) ? generateSearchKeywords(keyword, originalTitle) : originalTitle) : [];
         const searchPromises = targetSites.map(async (site) => {
             const site_profile = profOf(site);   // 🏷️ 发出时才附加:不进 1 小时搜索缓存,改 db.json 覆盖/档案表立即生效
             if (kazumi && kazumi.isKzSite(site)) {   // 🎌 规则站:模块自带关键词策略与缓存
@@ -3654,9 +4861,10 @@ app.get('/api/search', async (req, res) => {
                 return;
             }
             try {
-                const searchUrl = `${site.api}?ac=detail&wd=${encodeURIComponent(keyword)}`;
-                const { data } = await fetchWithProxyFallback(searchUrl, { timeout: 8000 }, site.key);
-                const list = data.list ? data.list.map(item => ({
+                const { data } = await siteSearchFetch(site, keyword);   // 关了搜索的站走本地片名索引
+                const sc = scoresLib && data.list ? scoresLib.itemScores(data.list, site.api) : null;   // 资源站自带的豆瓣分(见 lib/scores)
+                const list = data.list ? data.list.map((item, i) => ({
+                    ...(sc ? sc[i] : null),
                     vod_id: item.vod_id,
                     vod_name: item.vod_name,
                     vod_pic: item.vod_pic,
@@ -3664,7 +4872,8 @@ app.get('/api/search', async (req, res) => {
                     type_name: item.type_name, // 刷新线路后弹幕匹配提示(分类)要用
                     vod_play_url: item.vod_play_url,
                     site_key: site.key,
-                    site_name: site.name
+                    site_name: site.name,
+                    ...relX(item)
                 })) : [];
                 cacheManager.set('search', cacheKey, { list }, 3600);
                 allResults.push(...list.map(item => ({ ...item, site_profile })));   // 缓存里的 list 保持不带档案
@@ -3673,7 +4882,9 @@ app.get('/api/search', async (req, res) => {
             }
         });
         await Promise.all(searchPromises);
-        return res.json({ list: allResults });
+        if (!relevance) return res.json({ list: allResults });
+        // 指定了一个站 = 按 vod_id 找这一部(refreshEpisodes),原样给;搜全部站的才去掉不相干的
+        return res.json({ list: siteKey ? allResults.map(relevance.strip) : relevance.filter(allResults, relK) });
     }
 
     // SSE 流式模式
@@ -3683,12 +4894,12 @@ app.get('/api/search', async (req, res) => {
     res.setHeader('X-Accel-Buffering', 'no'); // 禁用 Nginx 缓冲
 
     // 生成搜索关键词变体
-    let searchKeywords = smartSearch
+    let searchKeywords = (smartSearch && !lite)
         ? generateSearchKeywords(keyword, originalTitle)
         : [keyword];
 
     // 智能翻译：如果关键词是英文，尝试通过 TMDB 获取中文名
-    if (smartSearch && isMainlyEnglish(keyword)) {
+    if (smartSearch && !lite && isMainlyEnglish(keyword)) {
         console.log(`[Smart Search] 检测到英文关键词，尝试获取中文翻译: ${keyword}`);
         const chineseTitles = await fetchChineseTitleFromTMDB(keyword);
         if (chineseTitles.length > 0) {
@@ -3704,9 +4915,28 @@ app.get('/api/search', async (req, res) => {
         }
     }
 
+    // 🔤 打错字:原词和它的变体在片库里一部都对不上 → 最像的那部插在原词后面一起搜(原词照搜:片库外的站可能有)
+    let fix = null;
+    if (titleFix && smartSearch && !lite && req.query.fix === '1') {
+        try { fix = await titleFix.suggest(keyword, searchKeywords.slice(1)); } catch (e) { fix = null; }
+        if (fix && fix.to) {
+            const add = [fix.to, ...generateSearchKeywords(fix.to)].filter((v) => v && !searchKeywords.includes(v));
+            searchKeywords.splice(1, 0, ...new Set(add));
+            console.log(`[Search Fix] ${keyword} → ${fix.to} (${fix.how})`);
+        } else fix = null;
+    }
+
     if (searchKeywords.length > 1) {
         console.log(`[Smart Search] 生成关键词变体: ${searchKeywords.join(' | ')}`);
     }
+
+    // 不相干的结果拦下来(见 lib/search-relevance):对得上的马上发,像的 / 只有简介提到的等没有更好的才发
+    const relK = relevance ? relevance.keywords(keyword, originalTitle, searchKeywords) : [];
+    const sseSend = (items) => { if (!res.writableEnded) res.write(`data: ${JSON.stringify(items)}\n\n`); };
+    const gate = relevance ? relevance.createGate({ K: relK, send: sseSend }) : { push: (k, items) => sseSend(items), end() { } };
+    if (fix) res.write(`event: fix\ndata: ${JSON.stringify({ from: keyword, to: fix.to, title: fix.title, how: fix.how })}\n\n`);
+    // 没登录降级了:告诉前端只搜了几个站
+    if (lite) res.write(`event: lite\ndata: ${JSON.stringify({ sites: sites.length, total: siteTotal })}\n\n`);
 
     // 用于跟踪已发送的结果，避免重复
     const sentVodIds = new Map(); // key: site_key_vod_id, value: true
@@ -3726,13 +4956,14 @@ app.get('/api/search', async (req, res) => {
                 sentVodIds.set(globalKey, true);
                 return true;
             });
-            if (items.length > 0) res.write(`data: ${JSON.stringify(items)}\n\n`);
+            if (items.length > 0) gate.push(site.key, items);
             return items;
         }
         // 对每个站点，尝试所有关键词变体
         const allResults = [];
+        const kws = searchKeywords.slice();
 
-        for (const kw of searchKeywords) {
+        for (const kw of kws) {
             const cacheKey = `${site.key}_${kw}`;
             const cached = cacheManager.get('search', cacheKey);
 
@@ -3746,17 +4977,16 @@ app.get('/api/search', async (req, res) => {
                         console.log(`[SSE Search] ${site.name} -> ${searchKeywords.length > 1 ? searchKeywords.join(' | ') : kw}`);
                     }
 
-                    // 构建请求 URL（带参数）
-                    const searchUrl = `${site.api}?ac=detail&wd=${encodeURIComponent(kw)}`;
-
-                    // 使用带代理回退的请求
-                    const { data, usedProxy } = await fetchWithProxyFallback(searchUrl, { timeout: 8000 }, site.key);
+                    // 使用带代理回退的请求(关了搜索的站走本地片名索引)
+                    const { data, usedProxy } = await siteSearchFetch(site, kw);
 
                     if (usedProxy && kw === searchKeywords[0]) {
                         console.log(`[SSE Search] ${site.name} 通过代理获取结果`);
                     }
 
-                    const list = data.list ? data.list.map(item => ({
+                    const sc = scoresLib && data.list ? scoresLib.itemScores(data.list, site.api) : null;
+                    const list = data.list ? data.list.map((item, i) => ({
+                        ...(sc ? sc[i] : null),
                         vod_id: item.vod_id,
                         vod_name: item.vod_name,
                         vod_pic: item.vod_pic,
@@ -3765,7 +4995,8 @@ app.get('/api/search', async (req, res) => {
                         type_name: item.type_name,
                         vod_content: item.vod_content,
                         vod_play_from: item.vod_play_from,
-                        vod_play_url: item.vod_play_url
+                        vod_play_url: item.vod_play_url,
+                        ...relX(item)
                     })) : [];
 
                     // 缓存结果 (1小时)
@@ -3778,6 +5009,11 @@ app.get('/api/search', async (req, res) => {
                         console.error(`[SSE Search Error] ${site.name}:`, error.message);
                     }
                 }
+            }
+            // 带逗号的片名,有的站把逗号当「或者」:回来一整批都不相干 → 换成最长的一段再搜一次
+            if (relevance && kw === searchKeywords[0] && allResults.length >= 10) {
+                const frag = relevance.fragment(kw);
+                if (frag && !kws.includes(frag) && !relevance.levels(allResults, relK).some((l) => l >= 2)) kws.push(frag);
             }
         }
 
@@ -3807,15 +5043,14 @@ app.get('/api/search', async (req, res) => {
             return false;
         });
 
-        if (newItems.length > 0) {
-            res.write(`data: ${JSON.stringify(newItems)}\n\n`);
-        }
+        if (newItems.length > 0) gate.push(site.key, newItems);
 
         return newItems;
     });
 
     // 等待所有搜索完成
     await Promise.all(searchPromises);
+    gate.end();
 
     // 发送完成事件
     res.write('event: done\ndata: {}\n\n');
@@ -3826,7 +5061,7 @@ app.get('/api/search', async (req, res) => {
 // 2b. 搜索 API - POST 版本 (用于单站点搜索)
 app.post('/api/search', async (req, res) => {
     const { keyword, siteKey } = req.body;
-    const sites = allSites();
+    const sites = searchSitesFor(req, allSites()).sites;   // 🔍 没登录只能搜降级后的那几个站
     const site = sites.find(s => s.key === siteKey);
 
     if (!site) return res.status(404).json({ error: 'Site not found' });
@@ -3839,15 +5074,13 @@ app.post('/api/search', async (req, res) => {
     const cached = cacheManager.get('search', cacheKey);
     if (cached) {
         console.log(`[Cache] Hit search: ${cacheKey}`);
-        return res.json(cached);
+        return res.json(relevance && cached.list ? { list: cached.list.map(relevance.strip) } : cached);
     }
 
     try {
         console.log(`[Search] ${site.name} -> ${keyword}`);
 
-        // 构建请求 URL
-        const searchUrl = `${site.api}?ac=detail&wd=${encodeURIComponent(keyword)}`;
-        const { data } = await fetchWithProxyFallback(searchUrl, { timeout: 8000 }, site.key);
+        const { data } = await siteSearchFetch(site, keyword);   // 关了搜索的站走本地片名索引
 
         // 简单的数据清洗
         const result = {
@@ -3967,7 +5200,7 @@ app.post('/api/detail', async (req, res) => {
 // 4. 图片代理与缓存 API (Server-Side Image Caching)
 app.get('/api/tmdb-image/:size/:filename', async (req, res) => {
     const { size, filename } = req.params;
-    const allowSizes = ['w300', 'w342', 'w500', 'w780', 'w1280', 'original'];
+    const allowSizes = ['w185', 'w300', 'w342', 'w500', 'w780', 'w1280', 'original'];
 
     // 安全检查：size 走白名单；filename 只允许 TMDB 实际格式 <字母数字>.<jpg/png/webp>，
     // 收紧后不再放过 '..' 或多段点，杜绝任何路径穿越尝试
@@ -4224,7 +5457,8 @@ app.get('/movie/:id', async (req, res) => {
     await renderMediaPage(req, res, 'movie');
 });
 
-app.get('/tv/:id', async (req, res) => {
+// 只认纯数字:/tv/ 下面是电视版的页面和脚本(public/tv),别的路径走静态文件 / 404,不能被这里改成跳首页
+app.get('/tv/:id(\\d+)', async (req, res) => {
     await renderMediaPage(req, res, 'tv');
 });
 
