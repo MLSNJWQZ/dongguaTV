@@ -21,6 +21,11 @@ android {
         }
     }
     buildTypes {
+        // 调试版:包名加 .debug、名字叫「E视界 调试」(src/debug/res),能和正式版同时装在一台机器上;WebView 可远程调试(真机冒烟测试 scripts/tv-device-test.mjs 用)
+        debug {
+            applicationIdSuffix ".debug"
+            versionNameSuffix "-debug"
+        }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
