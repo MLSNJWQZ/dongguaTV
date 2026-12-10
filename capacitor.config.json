@@ -3,7 +3,7 @@
     "appName": "E视界",
     "webDir": "public",
     "server": {
-        "url": "https://ednovas.video",
+        "url": "http://192.168.3.104:3000",
         "cleartext": true
     },
     "plugins": {
