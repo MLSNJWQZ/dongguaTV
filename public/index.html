@@ -4382,6 +4382,8 @@
         .hp-sub-note { margin: 6px 0 10px; color: var(--text-6); font-size: 13px; line-height: 1.6; word-break: break-word; }
         .hp-sub-t { margin: 12px 0 8px; color: var(--text-5); font-size: 13px; }
         .hp-sub-tags { flex-wrap: wrap; overflow: visible; }
+        /* 电脑(鼠标)横着滚不动这排标签 → 换行全部显示出来;手机 / 电视还是左右滑 */
+        @media (hover: hover) and (pointer: fine) { .hp-tags, .hp-sq .sl-tabs { flex-wrap: wrap; overflow: visible; } }
         .hp-sub-err { margin: 8px 0; color: var(--danger-soft); font-size: 13px; }
         .hp-sub .pl-tip { margin: 6px 0 10px; }
         @media (max-width: 600px) {
