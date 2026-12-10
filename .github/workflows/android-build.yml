@@ -13,15 +13,15 @@ on:
       app_name:
         description: 'App Name'
         required: true
-        default: 'E视界'
+        default: '我的影视'
       version_tag:
         description: 'Version Tag (e.g. v1.0.0)'
         required: true
         default: 'v1.1.0'
       app_id:
-        description: 'App ID 包名（留空=默认 com.ednovas.donguatv；要和另一个版本共存必须唯一，如 com.ednovas.donguatv.remote）'
+        description: 'App ID 包名（默认 com.mlsnjwqz.movies，与上游 com.ednovas.donguatv 不同以便共存）'
         required: false
-        default: ''
+        default: 'com.mlsnjwqz.movies'
 
 jobs:
   build:

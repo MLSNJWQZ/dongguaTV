@@ -4,7 +4,9 @@ android {
     namespace = "com.ednovas.donguatv"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
-        applicationId "com.ednovas.donguatv"
+        // 自用版包名（与上游 com.ednovas.donguatv 不同 → 两个 App 可共存）
+        // namespace 仍保持上游原值：Gradle 允许两者不同，这样上游改 Java 代码时不会产生路径冲突
+        applicationId "com.mlsnjwqz.movies"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1

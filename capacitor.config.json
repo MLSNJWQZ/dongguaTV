@@ -1,6 +1,6 @@
 ﻿{
-    "appId": "com.ednovas.donguatv",
-    "appName": "E视界",
+    "appId": "com.mlsnjwqz.movies",
+    "appName": "我的影视",
     "webDir": "public",
     "server": {
         "url": "http://192.168.3.104:3000",
